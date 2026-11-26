@@ -111,6 +111,47 @@ pub enum Error {
     /// caller's progress callback returned `false`.
     #[error("cancelled")]
     Cancelled,
+
+    /// The volume or image cannot be written, and `reason` says why in words
+    /// the app can show ("hardware locked", "journal needs replay").
+    #[error("read-only: {reason}")]
+    ReadOnly {
+        /// Why writing is refused.
+        reason: Cow<'static, str>,
+    },
+
+    /// A write needs more room than the volume has, or the room is too
+    /// fragmented or a fixed-size structure is full. `needed` and `free` count
+    /// the unit `what` allocates in (blocks for the allocator; a volume layer
+    /// may convert to bytes). `what` is a short static reason such as
+    /// "volume full", "too fragmented", "catalog full" or "journal too small".
+    #[error("no space ({what}): needed {needed}, free {free}")]
+    NoSpace {
+        /// How much the operation needed.
+        needed: u64,
+        /// How much was available.
+        free: u64,
+        /// Short reason, one of a small fixed set of phrases.
+        what: &'static str,
+    },
+
+    /// A write would create a name that is already in the folder.
+    #[error("\"{name}\" already exists")]
+    AlreadyExists {
+        /// The clashing name.
+        name: String,
+    },
+
+    /// A name the format cannot store.
+    #[error("invalid name: {reason}")]
+    InvalidName {
+        /// What is wrong with the name.
+        reason: Cow<'static, str>,
+    },
+
+    /// A folder with children cannot be removed.
+    #[error("the folder is not empty")]
+    NotEmpty,
 }
 
 impl Error {
@@ -141,6 +182,13 @@ pub enum IoContext {
         /// Length of the read in bytes.
         len: u64,
     },
+    /// A positional write to a block target.
+    Write {
+        /// Byte offset of the write.
+        offset: u64,
+        /// Length of the write in bytes.
+        len: u64,
+    },
     /// An operation on a host path. `op` is a gerund: "opening", "listing", "reading".
     Path {
         /// The operation, as a gerund.
@@ -155,6 +203,9 @@ impl fmt::Display for IoContext {
         match self {
             Self::Read { offset, len } => {
                 write!(f, "reading {len} bytes at byte offset {offset}")
+            }
+            Self::Write { offset, len } => {
+                write!(f, "writing {len} bytes at byte offset {offset}")
             }
             Self::Path { op, path } => write!(f, "{op} {}", path.display()),
         }
@@ -575,6 +626,46 @@ mod tests {
             },
         };
         assert_eq!(denied.to_string(), "opening dev: access denied");
+    }
+
+    #[test]
+    fn write_error_texts() {
+        assert_eq!(
+            IoContext::Write {
+                offset: 4096,
+                len: 512
+            }
+            .to_string(),
+            "writing 512 bytes at byte offset 4096"
+        );
+        assert_eq!(
+            Error::ReadOnly {
+                reason: "hardware locked".into()
+            }
+            .to_string(),
+            "read-only: hardware locked"
+        );
+        assert_eq!(
+            Error::NoSpace {
+                needed: 9,
+                free: 3,
+                what: "volume full"
+            }
+            .to_string(),
+            "no space (volume full): needed 9, free 3"
+        );
+        assert_eq!(
+            Error::AlreadyExists { name: "a".into() }.to_string(),
+            "\"a\" already exists"
+        );
+        assert_eq!(
+            Error::InvalidName {
+                reason: "too long".into()
+            }
+            .to_string(),
+            "invalid name: too long"
+        );
+        assert_eq!(Error::NotEmpty.to_string(), "the folder is not empty");
     }
 
     #[test]

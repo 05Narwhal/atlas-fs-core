@@ -8,9 +8,9 @@
 //! over it, then a [`Slice`] per partition. Every partition of a disk then
 //! shares one cache keyed by the base source's chunks.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, IoContext, Result};
 
 /// Positional, thread-safe reads over a fixed-size run of bytes.
 ///
@@ -175,9 +175,286 @@ impl BlockSource for MemSource {
     }
 }
 
+/// A [`BlockSource`] that can also be written.
+///
+/// Writes are bounded exactly like reads: a range that reaches past `len()`,
+/// or whose end overflows `u64`, fails with [`Error::OutOfBounds`] and
+/// writes nothing. A target never grows its medium.
+pub trait BlockTarget: BlockSource {
+    /// Writes all of `buf` at `offset`, or fails. An empty `buf` at any
+    /// `offset <= len()` succeeds.
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()>;
+
+    /// Durable barrier: every write that returned before this call is on the
+    /// medium when it returns.
+    fn flush(&self) -> Result<()>;
+}
+
+/// A writable sub-range of a [`BlockTarget`], such as one partition.
+///
+/// Offsets are relative to its start; `check_range` runs on every read and
+/// write, so a slice never touches bytes outside its range.
+#[derive(Clone)]
+pub struct WritableSlice {
+    inner: Arc<dyn BlockTarget>,
+    start: u64,
+    len: u64,
+}
+
+impl WritableSlice {
+    /// The `len` bytes of `inner` that begin at `start`.
+    ///
+    /// Fails with [`Error::OutOfBounds`] when the range does not lie inside
+    /// `inner`, as [`Slice::new`] does.
+    pub fn new(inner: Arc<dyn BlockTarget>, start: u64, len: u64) -> Result<Self> {
+        let size = inner.len();
+        match start.checked_add(len) {
+            Some(end) if end <= size => Ok(Self { inner, start, len }),
+            _ => Err(Error::OutOfBounds {
+                offset: start,
+                len,
+                size,
+            }),
+        }
+    }
+
+    /// Byte offset of the slice in the target it was cut from.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    fn map(&self, offset: u64, len: usize) -> Result<u64> {
+        check_range(offset, len, self.len)?;
+        self.start.checked_add(offset).ok_or(Error::OutOfBounds {
+            offset,
+            len: u64::try_from(len).unwrap_or(u64::MAX),
+            size: self.len,
+        })
+    }
+}
+
+impl BlockSource for WritableSlice {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let at = self.map(offset, buf.len())?;
+        self.inner.read_at(at, buf)
+    }
+
+    fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let at = self.map(offset, buf.len())?;
+        self.inner.read_bulk(at, buf)
+    }
+}
+
+impl BlockTarget for WritableSlice {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        let at = self.map(offset, buf.len())?;
+        self.inner.write_at(at, buf)
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A writable target held in memory: tests and the fuzzer.
+///
+/// A poisoned lock (a panic in another thread while it held the bytes) turns
+/// into an I/O error, not a panic.
+pub struct MemTarget {
+    bytes: Mutex<Vec<u8>>,
+    len: u64,
+}
+
+impl MemTarget {
+    /// `bytes` as a target with 512-byte sectors. The length is fixed here.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        Self {
+            bytes: Mutex::new(bytes),
+            len,
+        }
+    }
+
+    /// The bytes as they are now.
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Consumes the target and returns its bytes.
+    pub fn into_inner(self) -> Vec<u8> {
+        self.bytes
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock(&self, context: IoContext) -> Result<MutexGuard<'_, Vec<u8>>> {
+        self.bytes.lock().map_err(|_| {
+            Error::io(
+                context,
+                std::io::Error::other("memory target lock poisoned"),
+            )
+        })
+    }
+
+    /// Start index of a checked range, as `usize`.
+    fn index(&self, offset: u64, len: usize) -> Result<usize> {
+        check_range(offset, len, self.len)?;
+        usize::try_from(offset).map_err(|_| Error::OutOfBounds {
+            offset,
+            len: u64::try_from(len).unwrap_or(u64::MAX),
+            size: self.len,
+        })
+    }
+}
+
+impl BlockSource for MemTarget {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn sector_size(&self) -> u32 {
+        512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let start = self.index(offset, buf.len())?;
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let guard = self.lock(IoContext::Read { offset, len })?;
+        let src = start
+            .checked_add(buf.len())
+            .and_then(|end| guard.get(start..end))
+            .ok_or(Error::OutOfBounds {
+                offset,
+                len,
+                size: self.len,
+            })?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+impl BlockTarget for MemTarget {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        let start = self.index(offset, buf.len())?;
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let mut guard = self.lock(IoContext::Write { offset, len })?;
+        let dst = start
+            .checked_add(buf.len())
+            .and_then(|end| guard.get_mut(start..end))
+            .ok_or(Error::OutOfBounds {
+                offset,
+                len,
+                size: self.len,
+            })?;
+        dst.copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(len: usize) -> Arc<MemTarget> {
+        Arc::new(MemTarget::new(vec![0u8; len]))
+    }
+
+    #[test]
+    fn mem_target_write_read_and_bounds() {
+        let t = target(100);
+        assert_eq!(t.len(), 100);
+        assert_eq!(t.sector_size(), 512);
+        t.write_at(10, &[1, 2, 3]).unwrap();
+        let mut buf = [0u8; 5];
+        t.read_at(9, &mut buf).unwrap();
+        assert_eq!(buf, [0, 1, 2, 3, 0]);
+        t.write_at(97, &[7, 8, 9]).unwrap();
+        t.write_at(100, &[]).unwrap();
+        assert!(is_oob(t.write_at(98, &[1, 2, 3])));
+        assert!(is_oob(t.write_at(101, &[])));
+        assert!(is_oob(t.write_at(u64::MAX, &[1])));
+        assert!(is_oob(t.write_at(u64::MAX - 1, &[1, 2])));
+        assert!(is_oob(t.write_at(0, &[0u8; 101])));
+        // A refused write changes nothing and the length never grows.
+        let snap = t.snapshot();
+        assert_eq!(snap.len(), 100);
+        assert_eq!(&snap[97..], &[7, 8, 9]);
+        assert_eq!(snap[0], 0);
+        t.flush().unwrap();
+        let t = Arc::try_unwrap(t).ok().unwrap();
+        assert_eq!(t.into_inner().len(), 100);
+    }
+
+    #[test]
+    fn mem_target_poisoned_lock_is_an_error() {
+        let t = Arc::new(MemTarget::new(vec![0u8; 16]));
+        let t2 = t.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = t2.bytes.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(matches!(t.write_at(0, &[1]), Err(Error::Io { .. })));
+        assert!(matches!(t.read_at(0, &mut [0u8; 1]), Err(Error::Io { .. })));
+        // The snapshot path does not panic either.
+        assert_eq!(t.snapshot().len(), 16);
+    }
+
+    #[test]
+    fn writable_slice_new_and_bounds() {
+        let t = target(1000);
+        assert!(WritableSlice::new(t.clone(), 0, 1000).is_ok());
+        assert!(WritableSlice::new(t.clone(), 1000, 0).is_ok());
+        assert!(WritableSlice::new(t.clone(), 500, 501).is_err());
+        assert!(WritableSlice::new(t.clone(), u64::MAX, 2).is_err());
+        assert!(WritableSlice::new(t.clone(), 1, u64::MAX).is_err());
+
+        let s = WritableSlice::new(t.clone(), 300, 200).unwrap();
+        assert_eq!(s.len(), 200);
+        assert_eq!(s.start(), 300);
+        s.write_at(0, &[5, 6]).unwrap();
+        s.write_at(198, &[8, 9]).unwrap();
+        let mut got = [0u8; 2];
+        t.read_at(300, &mut got).unwrap();
+        assert_eq!(got, [5, 6]);
+        t.read_at(498, &mut got).unwrap();
+        assert_eq!(got, [8, 9]);
+        s.read_at(198, &mut got).unwrap();
+        assert_eq!(got, [8, 9]);
+        // Past the slice end, though the target has bytes there.
+        assert!(is_oob(s.write_at(199, &[1, 2])));
+        assert!(is_oob(s.write_at(u64::MAX, &[1])));
+        assert!(is_oob(s.write_at(200, &[1])));
+        assert!(s.write_at(200, &[]).is_ok());
+        assert!(is_oob(s.read_at(199, &mut got)));
+        let mut after = [9u8; 1];
+        t.read_at(500, &mut after).unwrap();
+        assert_eq!(after, [0]);
+        s.flush().unwrap();
+
+        // Nested slices compose and stay inside.
+        let inner: Arc<dyn BlockTarget> = Arc::new(s);
+        let nested = WritableSlice::new(inner, 20, 30).unwrap();
+        nested.write_at(0, &[42]).unwrap();
+        t.read_at(320, &mut after).unwrap();
+        assert_eq!(after, [42]);
+        assert!(is_oob(nested.write_at(30, &[1])));
+    }
 
     fn mem(len: usize) -> Arc<MemSource> {
         Arc::new(MemSource::new(

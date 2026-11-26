@@ -7,13 +7,16 @@
 //! Unix and `ReadFile` with an offset on Windows. There is no shared cursor,
 //! so any number of threads may read at once. The file is never memory
 //! mapped: a truncated or removed file must turn into an error, not a crash.
+//!
+//! [`FileTarget`] is the writable twin: the same positional I/O, opened
+//! read and write, never created, never truncated and never grown.
 
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, IoContext, Result};
-use crate::io::block::{BlockSource, check_range};
+use crate::io::block::{BlockSource, BlockTarget, check_range};
 
 /// A host file, such as a raw disk image, as a [`BlockSource`].
 ///
@@ -128,9 +131,218 @@ fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> 
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
+/// A host file, such as a raw disk image, as a [`BlockTarget`].
+///
+/// Opened for reading and writing; it is not created and not truncated, and
+/// its length is fixed at open: a write past the end fails with
+/// [`Error::OutOfBounds`] and the file does not grow. On Windows the file is
+/// opened with a share mode of read only, so no other handle can write it
+/// (a second `FileTarget` on the same path fails to open) while readers such
+/// as a [`FileSource`] still can.
+pub struct FileTarget {
+    file: File,
+    path: PathBuf,
+    len: u64,
+}
+
+impl FileTarget {
+    /// Opens the existing file at `path` for reading and writing.
+    ///
+    /// Fails with an I/O error in the "opening" context when the path does
+    /// not exist, cannot be written, is a directory, or (Windows) is already
+    /// open for writing elsewhere.
+    pub fn open(path: &Path) -> Result<Self> {
+        let context = || IoContext::Path {
+            op: "opening",
+            path: path.to_path_buf(),
+        };
+        let is_dir_error = || io::Error::from(io::ErrorKind::IsADirectory);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(false).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ: others may read, nobody else may write or delete.
+            options.share_mode(1);
+        }
+        let file = options.open(path).map_err(|e| {
+            let e = if path.is_dir() { is_dir_error() } else { e };
+            Error::io(context(), e)
+        })?;
+        let meta = file.metadata().map_err(|e| Error::io(context(), e))?;
+        if meta.is_dir() {
+            return Err(Error::io(context(), is_dir_error()));
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            len: meta.len(),
+        })
+    }
+
+    /// The path the file was opened from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl BlockSource for FileTarget {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn sector_size(&self) -> u32 {
+        512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.len)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        read_exact_at(&self.file, buf, offset)
+            .map_err(|e| Error::io(IoContext::Read { offset, len }, e))
+    }
+}
+
+impl BlockTarget for FileTarget {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.len)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        write_all_at(&self.file, buf, offset)
+            .map_err(|e| Error::io(IoContext::Write { offset, len }, e))
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.file.sync_data().map_err(|e| {
+            Error::io(
+                IoContext::Path {
+                    op: "flushing",
+                    path: self.path.clone(),
+                },
+                e,
+            )
+        })
+    }
+}
+
+/// Writes all of `buf` at `offset`, or fails.
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+/// Writes all of `buf` at `offset`, or fails.
+///
+/// `seek_write` also moves the handle's cursor; nothing here uses the cursor.
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    // Every successful pass shortens `buf` by at least one byte; a 0-byte
+    // write ends the loop with an error.
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the file accepted no bytes",
+                ));
+            }
+            Ok(n) => {
+                let advanced = u64::try_from(n).ok();
+                match (buf.get(n..), advanced.and_then(|a| offset.checked_add(a))) {
+                    (Some(rest), Some(next)) => {
+                        buf = rest;
+                        offset = next;
+                    }
+                    _ => return Err(io::Error::other("write accepted more bytes than given")),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Positional writes are only implemented for Unix and Windows hosts.
+#[cfg(not(any(unix, windows)))]
+fn write_all_at(_file: &File, _buf: &[u8], _offset: u64) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_write_read_back_and_never_grows() {
+        let data = pattern(10_000);
+        let tmp = temp_file(&data);
+        let t = FileTarget::open(&tmp.0).unwrap();
+        assert_eq!(t.len(), 10_000);
+        assert_eq!(t.path(), tmp.0.as_path());
+        t.write_at(100, &[1, 2, 3, 4]).unwrap();
+        t.write_at(9_996, &[9, 9, 9, 9]).unwrap();
+        t.write_at(10_000, &[]).unwrap();
+        t.flush().unwrap();
+        let mut buf = [0u8; 4];
+        t.read_at(100, &mut buf).unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
+        t.read_at(9_996, &mut buf).unwrap();
+        assert_eq!(buf, [9, 9, 9, 9]);
+        for (offset, len) in [
+            (9_997u64, 4usize),
+            (10_000, 1),
+            (10_001, 0),
+            (u64::MAX, 1),
+            (u64::MAX - 1, 2),
+        ] {
+            let err = t.write_at(offset, &vec![0xEEu8; len]).unwrap_err();
+            assert!(matches!(err, Error::OutOfBounds { .. }), "{err:?}");
+        }
+        drop(t);
+        let on_disk = std::fs::read(&tmp.0).unwrap();
+        assert_eq!(on_disk.len(), 10_000);
+        assert_eq!(&on_disk[100..104], &[1, 2, 3, 4]);
+        assert_eq!(&on_disk[9_996..], &[9, 9, 9, 9]);
+        assert_eq!(&on_disk[..100], &data[..100]);
+        assert_eq!(&on_disk[104..9_996], &data[104..9_996]);
+    }
+
+    #[test]
+    fn target_does_not_create_or_open_directories() {
+        let path = temp_path();
+        let err = FileTarget::open(&path).err().unwrap();
+        match err {
+            Error::Io { source, .. } => assert_eq!(source.kind(), io::ErrorKind::NotFound),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        assert!(!path.exists());
+        assert!(FileTarget::open(&std::env::temp_dir()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn target_opened_twice_for_write_fails_on_windows() {
+        let tmp = temp_file(&pattern(1000));
+        let first = FileTarget::open(&tmp.0).unwrap();
+        assert!(FileTarget::open(&tmp.0).is_err());
+        // Readers are still allowed.
+        let reader = FileSource::open(&tmp.0).unwrap();
+        first.write_at(0, &[0x5A]).unwrap();
+        let mut b = [0u8; 1];
+        reader.read_at(0, &mut b).unwrap();
+        assert_eq!(b, [0x5A]);
+        drop(first);
+        assert!(FileTarget::open(&tmp.0).is_ok());
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

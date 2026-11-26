@@ -11,6 +11,7 @@
 //! format may lack have defaults (`Unsupported` or empty), so a new format
 //! starts with the five required methods and grows from there.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -838,11 +839,141 @@ pub trait FileSystem: Send + Sync + 'static {
     fn identity(&self) -> Option<VolumeIdentity> {
         None
     }
+
+    /// The write side of this volume, when it was mounted writable. `None`
+    /// (the default) for every read-only mount.
+    fn writer(&self) -> Option<&dyn FileSystemWrite> {
+        None
+    }
+}
+
+/// Why an operation is allowed or not at some node (see [`WriteSupport`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Allowed {
+    /// The operation can be tried.
+    Yes,
+    /// It cannot, for this reason (shown to the person as is).
+    No(Cow<'static, str>),
+}
+
+impl Allowed {
+    /// True for [`Allowed::Yes`].
+    pub fn is_yes(&self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+/// What may be done at a node, and why not where it may not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteSupport {
+    /// Create a file or folder inside the node.
+    pub create: Allowed,
+    /// Rename or move the node.
+    pub rename: Allowed,
+    /// Remove the node.
+    pub remove: Allowed,
+    /// Replace the node's data.
+    pub overwrite: Allowed,
+}
+
+impl WriteSupport {
+    /// Every operation allowed.
+    pub fn all() -> Self {
+        Self {
+            create: Allowed::Yes,
+            rename: Allowed::Yes,
+            remove: Allowed::Yes,
+            overwrite: Allowed::Yes,
+        }
+    }
+
+    /// Every operation refused, all for the same `reason`.
+    pub fn none(reason: impl Into<Cow<'static, str>>) -> Self {
+        let reason = reason.into();
+        Self {
+            create: Allowed::No(reason.clone()),
+            rename: Allowed::No(reason.clone()),
+            remove: Allowed::No(reason.clone()),
+            overwrite: Allowed::No(reason),
+        }
+    }
+}
+
+/// Dates for a new or overwritten item. `None` means "now".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NewTimes {
+    /// Creation date.
+    pub created: Option<Timestamp>,
+    /// Modification date.
+    pub modified: Option<Timestamp>,
+}
+
+/// The write side of a filesystem mounted writable.
+///
+/// Every method takes `&self` and may be called from any thread; an
+/// implementation serialises operations itself. None of them may be called
+/// on the UI thread.
+pub trait FileSystemWrite: Send + Sync {
+    /// What is allowed here, and why not where it is not (the UI shows the reasons).
+    fn write_support(&self, node: NodeId) -> WriteSupport;
+
+    /// Creates an empty folder `name` inside `parent`.
+    fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId>;
+
+    /// Copies `len` bytes from `data` into a new file. `progress` gets the
+    /// bytes done and may return `Break`: the file is then removed again and
+    /// the call returns [`Error::Cancelled`].
+    fn create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId>;
+
+    /// Replaces the data of `node`. New blocks first, then the swap, then the
+    /// old blocks are freed. `progress` and cancel as in [`Self::create_file`].
+    fn overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()>;
+
+    /// Renames and moves within the volume, in one call.
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()>;
+
+    /// Removes a file or an empty folder ([`Error::NotEmpty`] otherwise).
+    /// Recursive delete is the caller's walk.
+    fn remove(&self, node: NodeId) -> Result<()>;
+
+    /// Checks a name without writing (the rename field and the drop use it first).
+    fn check_name(&self, parent: NodeId, name: &str) -> Result<()>;
+
+    /// Writes everything out and marks the volume cleanly unmounted.
+    fn close(&self) -> Result<()>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_support_helpers() {
+        let none = WriteSupport::none("hardware locked");
+        assert_eq!(none.create, Allowed::No("hardware locked".into()));
+        assert_eq!(none.overwrite, none.remove);
+        assert!(!none.rename.is_yes());
+        let all = WriteSupport::all();
+        assert!(all.create.is_yes() && all.rename.is_yes());
+        assert!(all.remove.is_yes() && all.overwrite.is_yes());
+        let times = NewTimes::default();
+        assert!(times.created.is_none() && times.modified.is_none());
+    }
 
     fn entry(name: &str, size: Option<u64>, modified: Option<Timestamp>) -> DirEntry<'_> {
         DirEntry {
