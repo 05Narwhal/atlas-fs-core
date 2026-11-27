@@ -1,5 +1,9 @@
 # Changelog
 
+## 26.0.3-a
+
+Write interface: BlockTarget, WritableSlice, MemTarget, FileTarget, FileSystemWrite, and a bitmap allocator.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.
