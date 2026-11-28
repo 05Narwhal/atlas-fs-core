@@ -920,6 +920,20 @@ pub trait FileSystemWrite: Send + Sync {
     /// Creates an empty folder `name` inside `parent`.
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId>;
 
+    /// Creates an empty folder `name` inside `parent` owned by `owner` with its
+    /// mode (the folder type bits are added). Formats that record no owner
+    /// ignore `owner` (the default calls [`Self::create_dir`]).
+    fn create_dir_as(
+        &self,
+        parent: NodeId,
+        name: &str,
+        times: &NewTimes,
+        owner: Owner,
+    ) -> Result<NodeId> {
+        let _ = owner;
+        self.create_dir(parent, name, times)
+    }
+
     /// Copies `len` bytes from `data` into a new file. `progress` gets the
     /// bytes done and may return `Break`: the file is then removed again and
     /// the call returns [`Error::Cancelled`].
