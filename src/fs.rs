@@ -968,8 +968,81 @@ pub trait FileSystemWrite: Send + Sync {
     /// Checks a name without writing (the rename field and the drop use it first).
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()>;
 
+    /// Runs `f` as one batch of creations. A format that can commit many new
+    /// files and folders together (HFS+ does) hands `f` a writer whose
+    /// `create_dir` and `create_file` defer their commit to the end of the
+    /// batch, or to the next call that is not a creation; everything created
+    /// is on disk when `batch` returns. The default runs `f` on `self`, one
+    /// commit per operation.
+    ///
+    /// The error is `f`'s own when it failed; else the commit's. Files that
+    /// `f` saw succeed may be lost when the commit at the end fails.
+    fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
+        f(&Forward(self))
+    }
+
     /// Writes everything out and marks the volume cleanly unmounted.
     fn close(&self) -> Result<()>;
+}
+
+/// `&T` as a [`FileSystemWrite`] of its own, so a default method can hand
+/// `self` on as a trait object when `Self` is not `Sized`.
+/// Every method with a default body in the trait must be forwarded here too,
+/// or an implementor's own version is skipped on the default `batch` path.
+struct Forward<'a, T: ?Sized>(&'a T);
+
+impl<T: FileSystemWrite + ?Sized> FileSystemWrite for Forward<'_, T> {
+    fn write_support(&self, node: NodeId) -> WriteSupport {
+        self.0.write_support(node)
+    }
+    fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
+        self.0.create_dir(parent, name, times)
+    }
+    fn create_dir_as(
+        &self,
+        parent: NodeId,
+        name: &str,
+        times: &NewTimes,
+        owner: Owner,
+    ) -> Result<NodeId> {
+        self.0.create_dir_as(parent, name, times, owner)
+    }
+    fn create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        self.0.create_file(parent, name, data, len, times, progress)
+    }
+    fn overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.0.overwrite(node, data, len, times, progress)
+    }
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        self.0.rename(node, new_parent, new_name)
+    }
+    fn remove(&self, node: NodeId) -> Result<()> {
+        self.0.remove(node)
+    }
+    fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.0.check_name(parent, name)
+    }
+    fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
+        self.0.batch(f)
+    }
+    fn close(&self) -> Result<()> {
+        self.0.close()
+    }
 }
 
 #[cfg(test)]
