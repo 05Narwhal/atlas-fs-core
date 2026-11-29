@@ -124,7 +124,8 @@ pub enum Error {
     /// fragmented or a fixed-size structure is full. `needed` and `free` count
     /// the unit `what` allocates in (blocks for the allocator; a volume layer
     /// may convert to bytes). `what` is a short static reason such as
-    /// "volume full", "too fragmented", "catalog full" or "journal too small".
+    /// "volume full", "too fragmented", "catalog full", "journal too small",
+    /// "MFT full", "index full" or "too many links".
     #[error("no space ({what}): needed {needed}, free {free}")]
     NoSpace {
         /// How much the operation needed.

@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -882,17 +882,39 @@ pub struct WriteSupport {
     pub remove: Allowed,
     /// Replace the node's data.
     pub overwrite: Allowed,
+    /// Make a hard link to the node, or one more name for it
+    /// ([`FileSystemWrite::link`], [`FileSystemWrite::remove_name`]).
+    pub links: Allowed,
+    /// Write and remove named streams on the node
+    /// ([`FileSystemWrite::write_xattr`], [`FileSystemWrite::remove_xattr`]).
+    pub streams: Allowed,
+    /// Change the node's security descriptor ([`FileSystemWrite::set_security`]).
+    pub security: Allowed,
+    /// Copy the node as an instant clone that shares its data
+    /// ([`FileSystemWrite::clone_file`]).
+    pub clone: Allowed,
 }
 
 impl WriteSupport {
-    /// Every operation allowed.
+    /// The four basic operations allowed (create, rename, remove, overwrite).
+    /// Links, streams, security and clones stay refused: a format opts in to
+    /// those one by one.
     pub fn all() -> Self {
         Self {
             create: Allowed::Yes,
             rename: Allowed::Yes,
             remove: Allowed::Yes,
             overwrite: Allowed::Yes,
+            links: Self::no_extra(),
+            streams: Self::no_extra(),
+            security: Self::no_extra(),
+            clone: Self::no_extra(),
         }
+    }
+
+    /// The reason the four extra operations carry until a format says otherwise.
+    pub fn no_extra() -> Allowed {
+        Allowed::No(Cow::Borrowed("not supported for this format"))
     }
 
     /// Every operation refused, all for the same `reason`.
@@ -902,7 +924,11 @@ impl WriteSupport {
             create: Allowed::No(reason.clone()),
             rename: Allowed::No(reason.clone()),
             remove: Allowed::No(reason.clone()),
-            overwrite: Allowed::No(reason),
+            overwrite: Allowed::No(reason.clone()),
+            links: Allowed::No(reason.clone()),
+            streams: Allowed::No(reason.clone()),
+            security: Allowed::No(reason.clone()),
+            clone: Allowed::No(reason),
         }
     }
 }
@@ -914,6 +940,81 @@ pub struct NewTimes {
     pub created: Option<Timestamp>,
     /// Modification date.
     pub modified: Option<Timestamp>,
+}
+
+/// Dates to set on an existing node. `None` leaves the date as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetTimes {
+    /// Creation date.
+    pub created: Option<Timestamp>,
+    /// Modification date.
+    pub modified: Option<Timestamp>,
+    /// Last access date.
+    pub accessed: Option<Timestamp>,
+    /// Date the record itself changed (NTFS MFT change time, APFS and HFS+ attribute change).
+    pub changed: Option<Timestamp>,
+}
+
+/// The Windows `FILE_ATTRIBUTE_*` bits. Formats with other flag sets map what
+/// they have (APFS and HFS+: hidden and read-only) and ignore the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FileAttributes(pub u32);
+
+impl FileAttributes {
+    /// `FILE_ATTRIBUTE_READONLY`.
+    pub const READ_ONLY: u32 = 0x0001;
+    /// `FILE_ATTRIBUTE_HIDDEN`.
+    pub const HIDDEN: u32 = 0x0002;
+    /// `FILE_ATTRIBUTE_SYSTEM`.
+    pub const SYSTEM: u32 = 0x0004;
+    /// `FILE_ATTRIBUTE_ARCHIVE`.
+    pub const ARCHIVE: u32 = 0x0020;
+    /// `FILE_ATTRIBUTE_COMPRESSED` (NTFS: setting it rewrites the data).
+    pub const COMPRESSED: u32 = 0x0800;
+
+    /// True when every bit of `mask` is set.
+    pub fn has(self, mask: u32) -> bool {
+        self.0 & mask == mask
+    }
+}
+
+/// What a copy carries into a new file ([`FileSystemWrite::create_file_with`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewFile {
+    /// The file's length in bytes.
+    pub len: u64,
+    /// Its dates.
+    pub times: NewTimes,
+    /// Its attributes; `None` leaves the format's default.
+    pub attributes: Option<FileAttributes>,
+    /// Byte ranges that are holes (sorted, disjoint, inside `len`). The data
+    /// reader is not asked for bytes inside them.
+    pub holes: Vec<Range<u64>>,
+    /// `None`: as the parent folder says (NTFS: inherits the folder's
+    /// compressed flag). `Some(true)`: compressed. `Some(false)`: not.
+    pub compress: Option<bool>,
+}
+
+/// What kind of link [`FileSystemWrite::create_link`] makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A symbolic link; `directory` says the target is a folder (NTFS needs to know).
+    Symlink {
+        /// True when the link points at a folder.
+        directory: bool,
+    },
+    /// An NTFS junction (a folder redirect). Other formats say `Unsupported`.
+    Junction,
+}
+
+/// How far [`FileSystemWrite::set_security`] reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplySecurity {
+    /// Only the node itself.
+    ThisItem,
+    /// The node, and everything below it that inherits from it is
+    /// re-inherited ("replace all child permissions").
+    ThisItemAndInheritors,
 }
 
 /// The write side of a filesystem mounted writable.
@@ -989,6 +1090,117 @@ pub trait FileSystemWrite: Send + Sync {
         f(&Forward(self))
     }
 
+    /// Creates a file with the facts a copy carries (attributes, holes,
+    /// compression). The default refuses `holes` and `compress == Some(true)`
+    /// with [`Error::Unsupported`] before anything is written, else calls
+    /// [`Self::create_file`] and then [`Self::set_attributes`] for the given
+    /// attributes (a format that cannot store them says `Unsupported` there,
+    /// which the default ignores; any other error is returned and the file
+    /// stays as created).
+    fn create_file_with(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        spec: &NewFile,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        if !spec.holes.is_empty() {
+            return Err(Error::unsupported("sparse files"));
+        }
+        if spec.compress == Some(true) {
+            return Err(Error::unsupported("compressed files"));
+        }
+        let node = self.create_file(parent, name, data, spec.len, &spec.times, progress)?;
+        if let Some(attributes) = spec.attributes {
+            match self.set_attributes(node, attributes) {
+                Ok(()) | Err(Error::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(node)
+    }
+
+    /// Writes the named stream `name` of `node` (NTFS alternate data stream,
+    /// APFS and HFS+ extended attribute), replacing it if it exists. Reads
+    /// `len` bytes from `data`; `progress` and cancel as in [`Self::create_file`].
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let _ = (node, name, data, len, progress);
+        Err(Error::unsupported("named streams"))
+    }
+
+    /// Removes the named stream `name` of `node`.
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        let _ = (node, name);
+        Err(Error::unsupported("named streams"))
+    }
+
+    /// A hard link: one more name `name` in `new_parent` for `node`.
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        let _ = (node, new_parent, name);
+        Err(Error::unsupported("hard links"))
+    }
+
+    /// Removes the one name `name` in `parent`, the name the person reached
+    /// the item by; the item and its data go with the last name. A format
+    /// with hard links implements this, and the app calls it in place of
+    /// [`Self::remove`] where [`WriteSupport::links`] is allowed.
+    ///
+    /// The default cannot know how many names the item has (this trait has no
+    /// lookup), so it says `Unsupported`; the caller then uses [`Self::remove`].
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        let _ = (parent, name);
+        Err(Error::unsupported("removing one name of a linked item"))
+    }
+
+    /// A symbolic link `name` in `parent` pointing at `target` (and, with
+    /// [`LinkKind::Junction`], an NTFS junction).
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        let _ = (parent, name, target, kind, times);
+        Err(Error::unsupported("links"))
+    }
+
+    /// Sets dates on an existing node.
+    fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
+        let _ = (node, times);
+        Err(Error::unsupported("setting dates"))
+    }
+
+    /// Sets read-only, hidden, system and archive; on NTFS also compressed
+    /// (which rewrites the data).
+    fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
+        let _ = (node, attributes);
+        Err(Error::unsupported("setting attributes"))
+    }
+
+    /// Sets the security of `node` from a raw self-relative descriptor (NTFS).
+    /// Formats that keep owner and mode instead say `Unsupported`.
+    fn set_security(&self, node: NodeId, descriptor: &[u8], apply: ApplySecurity) -> Result<()> {
+        let _ = (node, descriptor, apply);
+        Err(Error::unsupported("security descriptors"))
+    }
+
+    /// An instant copy `name` in `new_parent` that shares `node`'s data (APFS
+    /// clones). Formats without sharing say `Unsupported`.
+    fn clone_file(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<NodeId> {
+        let _ = (node, new_parent, name);
+        Err(Error::unsupported("clones"))
+    }
+
     /// Writes everything out and marks the volume cleanly unmounted.
     fn close(&self) -> Result<()>;
 }
@@ -1045,6 +1257,57 @@ impl<T: FileSystemWrite + ?Sized> FileSystemWrite for Forward<'_, T> {
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.0.check_name(parent, name)
     }
+    fn create_file_with(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        spec: &NewFile,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        self.0.create_file_with(parent, name, data, spec, progress)
+    }
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.0.write_xattr(node, name, data, len, progress)
+    }
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        self.0.remove_xattr(node, name)
+    }
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        self.0.link(node, new_parent, name)
+    }
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.0.remove_name(parent, name)
+    }
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        self.0.create_link(parent, name, target, kind, times)
+    }
+    fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
+        self.0.set_times(node, times)
+    }
+    fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
+        self.0.set_attributes(node, attributes)
+    }
+    fn set_security(&self, node: NodeId, descriptor: &[u8], apply: ApplySecurity) -> Result<()> {
+        self.0.set_security(node, descriptor, apply)
+    }
+    fn clone_file(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<NodeId> {
+        self.0.clone_file(node, new_parent, name)
+    }
     fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
         self.0.batch(f)
     }
@@ -1068,6 +1331,166 @@ mod tests {
         assert!(all.remove.is_yes() && all.overwrite.is_yes());
         let times = NewTimes::default();
         assert!(times.created.is_none() && times.modified.is_none());
+    }
+
+    /// A writer that only records what the defaults did.
+    struct Stub {
+        created: std::sync::Mutex<Vec<String>>,
+        attrs_result: fn() -> Result<()>,
+    }
+
+    impl FileSystemWrite for Stub {
+        fn write_support(&self, _node: NodeId) -> WriteSupport {
+            WriteSupport::all()
+        }
+        fn create_dir(&self, _p: NodeId, _n: &str, _t: &NewTimes) -> Result<NodeId> {
+            Ok(NodeId(2))
+        }
+        fn create_file(
+            &self,
+            _parent: NodeId,
+            name: &str,
+            data: &mut dyn std::io::Read,
+            len: u64,
+            _times: &NewTimes,
+            _progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        ) -> Result<NodeId> {
+            let mut sink = Vec::new();
+            data.read_to_end(&mut sink)
+                .map_err(|e| Error::unsupported(e.to_string()))?;
+            assert_eq!(sink.len() as u64, len);
+            self.created.lock().unwrap().push(name.to_owned());
+            Ok(NodeId(3))
+        }
+        fn overwrite(
+            &self,
+            _node: NodeId,
+            _data: &mut dyn std::io::Read,
+            _len: u64,
+            _times: &NewTimes,
+            _progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn rename(&self, _n: NodeId, _p: NodeId, _name: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _n: NodeId) -> Result<()> {
+            Ok(())
+        }
+        fn check_name(&self, _p: NodeId, _n: &str) -> Result<()> {
+            Ok(())
+        }
+        fn set_attributes(&self, _n: NodeId, _a: FileAttributes) -> Result<()> {
+            (self.attrs_result)()
+        }
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stub(attrs_result: fn() -> Result<()>) -> Stub {
+        Stub {
+            created: Default::default(),
+            attrs_result,
+        }
+    }
+
+    #[test]
+    fn new_operations_default_to_unsupported_and_support_flags_are_no() {
+        let all = WriteSupport::all();
+        assert!(!all.links.is_yes() && !all.streams.is_yes());
+        assert!(!all.security.is_yes() && !all.clone.is_yes());
+        let none = WriteSupport::none("x");
+        assert!(!none.links.is_yes() && !none.clone.is_yes());
+        let s = stub(|| Ok(()));
+        let n = NodeId(1);
+        let mut empty: &[u8] = &[];
+        let mut go = |_: u64| ControlFlow::Continue(());
+        assert!(matches!(s.link(n, n, "a"), Err(Error::Unsupported(_))));
+        assert!(matches!(s.remove_name(n, "a"), Err(Error::Unsupported(_))));
+        assert!(matches!(s.remove_xattr(n, "a"), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            s.write_xattr(n, "a", &mut empty, 0, &mut go),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            s.set_times(n, &SetTimes::default()),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            s.clone_file(n, n, "a"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            s.set_security(n, &[], ApplySecurity::ThisItem),
+            Err(Error::Unsupported(_))
+        ));
+        let k = LinkKind::Symlink { directory: false };
+        assert!(matches!(
+            s.create_link(n, "l", "t", k, &NewTimes::default()),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn create_file_with_default_refuses_before_writing_then_sets_attributes() {
+        let n = NodeId(1);
+        let mut go = |_: u64| ControlFlow::Continue(());
+        let data = [1u8, 2, 3];
+        // Holes and compression are refused with nothing written.
+        let s = stub(|| Ok(()));
+        let holey = NewFile {
+            len: 3,
+            holes: vec![0..1],
+            ..NewFile::default()
+        };
+        let r = s.create_file_with(n, "f", &mut &data[..], &holey, &mut go);
+        assert!(matches!(r, Err(Error::Unsupported(_))));
+        let packed = NewFile {
+            len: 3,
+            compress: Some(true),
+            ..NewFile::default()
+        };
+        let r = s.create_file_with(n, "f", &mut &data[..], &packed, &mut go);
+        assert!(matches!(r, Err(Error::Unsupported(_))));
+        assert!(s.created.lock().unwrap().is_empty());
+        // Plain: created, attributes Unsupported is ignored.
+        let plain = NewFile {
+            len: 3,
+            attributes: Some(FileAttributes(FileAttributes::HIDDEN)),
+            ..NewFile::default()
+        };
+        let s = stub(|| Err(Error::unsupported("setting attributes")));
+        assert_eq!(
+            s.create_file_with(n, "f", &mut &data[..], &plain, &mut go)
+                .unwrap(),
+            NodeId(3)
+        );
+        assert_eq!(s.created.lock().unwrap().as_slice(), ["f"]);
+        // Any other attribute error is returned, the file stays.
+        let s = stub(|| Err(Error::AlreadyExists { name: "x".into() }));
+        let r = s.create_file_with(n, "g", &mut &data[..], &plain, &mut go);
+        assert!(matches!(r, Err(Error::AlreadyExists { .. })));
+        assert_eq!(s.created.lock().unwrap().as_slice(), ["g"]);
+        // The batch default forwards the new methods too.
+        let s = stub(|| Ok(()));
+        s.batch(&mut |w| {
+            assert!(matches!(w.link(n, n, "a"), Err(Error::Unsupported(_))));
+            w.create_file_with(n, "h", &mut &data[..], &plain, &mut go)
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(s.created.lock().unwrap().as_slice(), ["h"]);
+    }
+
+    #[test]
+    fn file_attributes_has_checks_every_bit() {
+        let a = FileAttributes(FileAttributes::HIDDEN | FileAttributes::ARCHIVE);
+        assert!(a.has(FileAttributes::HIDDEN));
+        assert!(a.has(FileAttributes::HIDDEN | FileAttributes::ARCHIVE));
+        assert!(!a.has(FileAttributes::HIDDEN | FileAttributes::SYSTEM));
     }
 
     fn entry(name: &str, size: Option<u64>, modified: Option<Timestamp>) -> DirEntry<'_> {
