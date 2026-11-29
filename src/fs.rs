@@ -801,6 +801,14 @@ pub trait FileSystem: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The raw self-relative security descriptor of `node` (NTFS: found
+    /// through the node's security id and `$Secure`). `Ok(None)` when the
+    /// format keeps none or the node has none (the default).
+    fn security(&self, node: NodeId) -> Result<Option<Arc<[u8]>>> {
+        let _ = node;
+        Ok(None)
+    }
+
     /// The volume's snapshots, in no particular order. Empty where the
     /// format has none (the default). May read from disk.
     fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
