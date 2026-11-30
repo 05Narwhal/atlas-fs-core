@@ -988,7 +988,10 @@ pub struct NewFile {
     /// Its attributes; `None` leaves the format's default.
     pub attributes: Option<FileAttributes>,
     /// Byte ranges that are holes (sorted, disjoint, inside `len`). The data
-    /// reader is not asked for bytes inside them.
+    /// reader of `create_file_with` yields only the bytes **outside** the
+    /// holes, in order (`len` minus the holes' length of them): a hole is
+    /// never read, and a caller that passes the whole file shifts everything
+    /// after the first hole. A format that cannot keep a hole stores zeros.
     pub holes: Vec<Range<u64>>,
     /// `None`: as the parent folder says (NTFS: inherits the folder's
     /// compressed flag). `Some(true)`: compressed. `Some(false)`: not.
