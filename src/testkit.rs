@@ -806,10 +806,43 @@ pub mod ops {
     /// be. `ignore` names entries of the top folder that are the volume's own
     /// ([`top_names`] of a fresh one). An empty answer: as expected.
     pub fn verify(fs: &dyn FileSystem, tree: &Tree, exact: bool, ignore: &[String]) -> Vec<String> {
+        // One walk of the volume first: finding each path by its names would
+        // read a folder of thousands once per file.
+        let mut listed = BTreeMap::new();
+        let mut walked = Vec::new();
+        let mut folders = vec![(fs.root(), String::new(), 0usize)];
+        let mut seen = 0usize;
+        while let Some((dir, prefix, depth)) = folders.pop() {
+            let entries = match list(fs, dir) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    walked.push(format!("/{prefix}: {error}"));
+                    continue;
+                }
+            };
+            for (node, name, kind) in entries {
+                seen += 1;
+                if depth == 0 && ignore.contains(&name) {
+                    continue;
+                }
+                let path = format!("{prefix}{name}");
+                if !tree.0.contains_key(&path) {
+                    walked.push(format!("{path}: should not be there"));
+                } else if kind == NodeKind::Directory && depth < MAX_DEPTH && seen < MAX_ENTRIES {
+                    folders.push((node, format!("{path}/"), depth + 1));
+                }
+                listed.insert(path, node);
+            }
+        }
         let mut problems = Vec::new();
         for (path, item) in &tree.0 {
             let found = (|| -> Result<Option<String>> {
-                let node = find(fs, path)?;
+                // A path the walk did not give is looked up by name, as a
+                // format that matches names by its own rules answers it.
+                let node = match listed.get(path) {
+                    Some(&node) => node,
+                    None => find(fs, path)?,
+                };
                 let kind = fs.metadata(node)?.kind;
                 match item {
                     Item::Folder if kind == NodeKind::Directory => Ok(None),
@@ -823,31 +856,8 @@ pub mod ops {
                 Err(error) => problems.push(format!("{path}: {error}")),
             }
         }
-        if !exact {
-            return problems;
-        }
-        let mut folders = vec![(fs.root(), String::new(), 0usize)];
-        let mut seen = 0usize;
-        while let Some((dir, prefix, depth)) = folders.pop() {
-            let entries = match list(fs, dir) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    problems.push(format!("/{prefix}: {error}"));
-                    continue;
-                }
-            };
-            for (node, name, kind) in entries {
-                seen += 1;
-                if depth == 0 && ignore.contains(&name) {
-                    continue;
-                }
-                let path = format!("{prefix}{name}");
-                if !tree.0.contains_key(&path) {
-                    problems.push(format!("{path}: should not be there"));
-                } else if kind == NodeKind::Directory && depth < MAX_DEPTH && seen < MAX_ENTRIES {
-                    folders.push((node, format!("{path}/"), depth + 1));
-                }
-            }
+        if exact {
+            problems.append(&mut walked);
         }
         problems
     }
