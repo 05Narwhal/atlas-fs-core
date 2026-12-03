@@ -893,12 +893,15 @@ pub struct WriteSupport {
     /// Copy the node as an instant clone that shares its data
     /// ([`FileSystemWrite::clone_file`]).
     pub clone: Allowed,
+    /// Change the node's POSIX mode bits, owner and group
+    /// ([`FileSystemWrite::set_mode`], [`FileSystemWrite::set_owner`]).
+    pub unix: Allowed,
 }
 
 impl WriteSupport {
     /// The four basic operations allowed (create, rename, remove, overwrite).
-    /// Links, streams, security and clones stay refused: a format opts in to
-    /// those one by one.
+    /// Links, streams, security, clones and POSIX metadata stay refused: a
+    /// format opts in to those one by one.
     pub fn all() -> Self {
         Self {
             create: Allowed::Yes,
@@ -909,10 +912,11 @@ impl WriteSupport {
             streams: Self::no_extra(),
             security: Self::no_extra(),
             clone: Self::no_extra(),
+            unix: Self::no_extra(),
         }
     }
 
-    /// The reason the four extra operations carry until a format says otherwise.
+    /// The reason the extra operations carry until a format says otherwise.
     pub fn no_extra() -> Allowed {
         Allowed::No(Cow::Borrowed("not supported for this format"))
     }
@@ -928,7 +932,8 @@ impl WriteSupport {
             links: Allowed::No(reason.clone()),
             streams: Allowed::No(reason.clone()),
             security: Allowed::No(reason.clone()),
-            clone: Allowed::No(reason),
+            clone: Allowed::No(reason.clone()),
+            unix: Allowed::No(reason),
         }
     }
 }
@@ -996,6 +1001,121 @@ pub struct NewFile {
     /// `None`: as the parent folder says (NTFS: inherits the folder's
     /// compressed flag). `Some(true)`: compressed. `Some(false)`: not.
     pub compress: Option<bool>,
+    /// POSIX mode and owner, where the source has them and the target keeps
+    /// them; `None` leaves the format's default.
+    pub unix: Option<UnixMeta>,
+}
+
+/// The POSIX mode bits and owner of an item a writer makes or changes
+/// ([`NewFile::unix`], [`FileSystemWrite::set_mode`],
+/// [`FileSystemWrite::set_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnixMeta {
+    /// The permission bits and the set-user-id, set-group-id and sticky bits
+    /// ([`UnixMeta::PERMISSIONS`]). A writer ignores any file type bits.
+    pub mode: u32,
+    /// The owning user's ID.
+    pub uid: u32,
+    /// The owning group's ID.
+    pub gid: u32,
+}
+
+impl UnixMeta {
+    /// The mode bits a writer takes from [`UnixMeta::mode`].
+    pub const PERMISSIONS: u32 = 0o7777;
+    /// The mode of a new file copied from a source that records none.
+    pub const FILE_MODE: u32 = 0o644;
+    /// The mode of a new folder made from a source that records none.
+    pub const FOLDER_MODE: u32 = 0o755;
+}
+
+/// What a volume records, without its file type bits.
+impl From<Owner> for UnixMeta {
+    fn from(owner: Owner) -> Self {
+        Self {
+            mode: u32::from(owner.mode) & Self::PERMISSIONS,
+            uid: owner.user,
+            gid: owner.group,
+        }
+    }
+}
+
+/// For [`FileSystemWrite::create_dir_as`]; the type bits stay clear.
+impl From<UnixMeta> for Owner {
+    fn from(meta: UnixMeta) -> Self {
+        Self {
+            user: meta.uid,
+            group: meta.gid,
+            // Twelve bits: they always fit.
+            mode: u16::try_from(meta.mode & UnixMeta::PERMISSIONS).unwrap_or(0),
+        }
+    }
+}
+
+/// How bad a [`CheckProblem`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProblemKind {
+    /// Damage: no write, finished or cut off, may leave this.
+    Damage,
+    /// What a cut-off write may leave and the format's own replay or checker
+    /// puts right without losing anything: space marked used that nothing
+    /// uses, a dirty flag, a mirror or a count out of step.
+    Leftover,
+}
+
+/// One thing a consistency check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckProblem {
+    /// How bad.
+    pub kind: ProblemKind,
+    /// What and where, in one line.
+    pub message: String,
+}
+
+/// What [`FileSystemWrite::check`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    /// What is wrong. Empty: clean.
+    pub problems: Vec<CheckProblem>,
+    /// How many things were looked at (files, folders, records: the format
+    /// says), so that a check that looked at nothing can be told from a clean
+    /// volume.
+    pub checked: u64,
+}
+
+impl CheckReport {
+    /// The most problems [`CheckReport::add`] keeps.
+    pub const MAX_PROBLEMS: usize = 100;
+
+    /// True when nothing was found.
+    pub fn is_clean(&self) -> bool {
+        self.problems.is_empty()
+    }
+
+    /// True when nothing found is [`ProblemKind::Damage`].
+    pub fn is_crash_safe(&self) -> bool {
+        self.problems.iter().all(|p| p.kind != ProblemKind::Damage)
+    }
+
+    /// Records a problem. Past [`CheckReport::MAX_PROBLEMS`] only damage is
+    /// still taken, and it replaces the last leftover, so a report never
+    /// looks crash-safe because it was full.
+    pub fn add(&mut self, kind: ProblemKind, message: impl Into<String>) {
+        let problem = CheckProblem {
+            kind,
+            message: message.into(),
+        };
+        if self.problems.len() < Self::MAX_PROBLEMS {
+            self.problems.push(problem);
+        } else if kind == ProblemKind::Damage
+            && let Some(slot) = self
+                .problems
+                .iter_mut()
+                .rfind(|p| p.kind != ProblemKind::Damage)
+        {
+            *slot = problem;
+        }
+    }
 }
 
 /// What kind of link [`FileSystemWrite::create_link`] makes.
@@ -1094,12 +1214,14 @@ pub trait FileSystemWrite: Send + Sync {
     }
 
     /// Creates a file with the facts a copy carries (attributes, holes,
-    /// compression). The default refuses `holes` and `compress == Some(true)`
-    /// with [`Error::Unsupported`] before anything is written, else calls
-    /// [`Self::create_file`] and then [`Self::set_attributes`] for the given
-    /// attributes (a format that cannot store them says `Unsupported` there,
-    /// which the default ignores; any other error is returned and the file
-    /// stays as created).
+    /// compression, POSIX mode and owner). The default refuses `holes` and
+    /// `compress == Some(true)` with [`Error::Unsupported`] before anything is
+    /// written, else calls [`Self::create_file`], then [`Self::set_owner`] and
+    /// [`Self::set_mode`] for `unix`, then [`Self::set_attributes`] for the
+    /// given attributes (last: a read-only flag may lock the item). A format
+    /// that cannot store one of these says `Unsupported` there, which the
+    /// default ignores; any other error is returned and the file stays as
+    /// created.
     fn create_file_with(
         &self,
         parent: NodeId,
@@ -1115,11 +1237,13 @@ pub trait FileSystemWrite: Send + Sync {
             return Err(Error::unsupported("compressed files"));
         }
         let node = self.create_file(parent, name, data, spec.len, &spec.times, progress)?;
+        if let Some(unix) = spec.unix {
+            // The owner first: a change of owner may clear the set-id bits.
+            unless_unsupported(self.set_owner(node, unix.uid, unix.gid))?;
+            unless_unsupported(self.set_mode(node, unix.mode))?;
+        }
         if let Some(attributes) = spec.attributes {
-            match self.set_attributes(node, attributes) {
-                Ok(()) | Err(Error::Unsupported(_)) => {}
-                Err(e) => return Err(e),
-            }
+            unless_unsupported(self.set_attributes(node, attributes))?;
         }
         Ok(node)
     }
@@ -1204,8 +1328,41 @@ pub trait FileSystemWrite: Send + Sync {
         Err(Error::unsupported("clones"))
     }
 
+    /// Sets the POSIX mode bits of `node`: the permissions and the set-id and
+    /// sticky bits ([`UnixMeta::PERMISSIONS`]); file type bits are ignored.
+    /// ext, XFS, Btrfs, F2FS, HFS+ and APFS record them; formats without them
+    /// say `Unsupported` (the default).
+    fn set_mode(&self, node: NodeId, mode: u32) -> Result<()> {
+        let _ = (node, mode);
+        Err(Error::unsupported("permissions"))
+    }
+
+    /// Sets the owning user and group of `node`. The formats of
+    /// [`Self::set_mode`].
+    fn set_owner(&self, node: NodeId, uid: u32, gid: u32) -> Result<()> {
+        let _ = (node, uid, gid);
+        Err(Error::unsupported("owners"))
+    }
+
+    /// The format's own consistency check over what this writer touched and the
+    /// structures it depends on (the same check the crate's tests run). It
+    /// reads what is on the target, so a writer that holds changes back commits
+    /// them first or says what it checked. Never writes damage right.
+    fn check(&self) -> Result<CheckReport> {
+        Err(Error::unsupported("checking the volume"))
+    }
+
     /// Writes everything out and marks the volume cleanly unmounted.
     fn close(&self) -> Result<()>;
+}
+
+/// `result`, with [`Error::Unsupported`] taken as done: for the facts a copy
+/// carries that a format may have no place for.
+fn unless_unsupported(result: Result<()>) -> Result<()> {
+    match result {
+        Err(Error::Unsupported(_)) => Ok(()),
+        other => other,
+    }
 }
 
 /// `&T` as a [`FileSystemWrite`] of its own, so a default method can hand
@@ -1313,6 +1470,15 @@ impl<T: FileSystemWrite + ?Sized> FileSystemWrite for Forward<'_, T> {
     }
     fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
         self.0.batch(f)
+    }
+    fn set_mode(&self, node: NodeId, mode: u32) -> Result<()> {
+        self.0.set_mode(node, mode)
+    }
+    fn set_owner(&self, node: NodeId, uid: u32, gid: u32) -> Result<()> {
+        self.0.set_owner(node, uid, gid)
+    }
+    fn check(&self) -> Result<CheckReport> {
+        self.0.check()
     }
     fn close(&self) -> Result<()> {
         self.0.close()
@@ -1486,6 +1652,164 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.created.lock().unwrap().as_slice(), ["h"]);
+    }
+
+    /// A writer with POSIX metadata that records the order of the calls.
+    struct Unix {
+        calls: std::sync::Mutex<Vec<String>>,
+        mode_result: fn() -> Result<()>,
+    }
+
+    impl Unix {
+        fn note(&self, what: String) {
+            self.calls.lock().unwrap().push(what);
+        }
+    }
+
+    impl FileSystemWrite for Unix {
+        fn write_support(&self, _node: NodeId) -> WriteSupport {
+            WriteSupport::all()
+        }
+        fn create_dir(&self, _p: NodeId, _n: &str, _t: &NewTimes) -> Result<NodeId> {
+            Ok(NodeId(2))
+        }
+        fn create_file(
+            &self,
+            _parent: NodeId,
+            _name: &str,
+            _data: &mut dyn std::io::Read,
+            _len: u64,
+            _times: &NewTimes,
+            _progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        ) -> Result<NodeId> {
+            self.note("create".into());
+            Ok(NodeId(3))
+        }
+        fn overwrite(
+            &self,
+            _node: NodeId,
+            _data: &mut dyn std::io::Read,
+            _len: u64,
+            _times: &NewTimes,
+            _progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn rename(&self, _n: NodeId, _p: NodeId, _name: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _n: NodeId) -> Result<()> {
+            Ok(())
+        }
+        fn check_name(&self, _p: NodeId, _n: &str) -> Result<()> {
+            Ok(())
+        }
+        fn set_mode(&self, _n: NodeId, mode: u32) -> Result<()> {
+            self.note(format!("mode {mode:o}"));
+            (self.mode_result)()
+        }
+        fn set_owner(&self, _n: NodeId, uid: u32, gid: u32) -> Result<()> {
+            self.note(format!("owner {uid}:{gid}"));
+            Ok(())
+        }
+        fn set_attributes(&self, _n: NodeId, _a: FileAttributes) -> Result<()> {
+            self.note("attributes".into());
+            Ok(())
+        }
+        fn check(&self) -> Result<CheckReport> {
+            Ok(CheckReport {
+                problems: Vec::new(),
+                checked: 7,
+            })
+        }
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unix_metadata_is_applied_owner_then_mode_then_attributes_and_forwarded() {
+        let spec = NewFile {
+            attributes: Some(FileAttributes(FileAttributes::READ_ONLY)),
+            unix: Some(UnixMeta {
+                mode: 0o640,
+                uid: 1000,
+                gid: 100,
+            }),
+            ..NewFile::default()
+        };
+        let writer = Unix {
+            calls: Default::default(),
+            mode_result: || Ok(()),
+        };
+        let mut go = |_: u64| ControlFlow::Continue(());
+        // Through `batch`, whose default wraps the writer: its own methods are reached.
+        writer
+            .batch(&mut |w| {
+                w.create_file_with(NodeId(1), "f", &mut std::io::empty(), &spec, &mut go)?;
+                assert_eq!(w.check()?.checked, 7);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            writer.calls.lock().unwrap().as_slice(),
+            ["create", "owner 1000:100", "mode 640", "attributes"]
+        );
+        // A refusal that is not "unsupported" is the caller's error.
+        let writer = Unix {
+            calls: Default::default(),
+            mode_result: || Err(Error::AlreadyExists { name: "x".into() }),
+        };
+        let r = writer.create_file_with(NodeId(1), "f", &mut std::io::empty(), &spec, &mut go);
+        assert!(matches!(r, Err(Error::AlreadyExists { .. })));
+        // A writer without them: the file is made and nothing fails.
+        let plain = stub(|| Ok(()));
+        let bare = NewFile {
+            unix: spec.unix,
+            ..NewFile::default()
+        };
+        plain
+            .create_file_with(NodeId(1), "g", &mut std::io::empty(), &bare, &mut go)
+            .unwrap();
+        assert!(matches!(
+            plain.set_mode(NodeId(1), 0o600),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            plain.set_owner(NodeId(1), 0, 0),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(plain.check(), Err(Error::Unsupported(_))));
+        assert!(!WriteSupport::all().unix.is_yes());
+    }
+
+    #[test]
+    fn owners_and_unix_metadata_convert_without_the_type_bits() {
+        let owner = Owner {
+            user: 501,
+            group: 20,
+            mode: 0o100_644,
+        };
+        let meta = UnixMeta::from(owner);
+        assert_eq!((meta.mode, meta.uid, meta.gid), (0o644, 501, 20));
+        let back = Owner::from(UnixMeta {
+            mode: 0o104_755,
+            ..meta
+        });
+        assert_eq!(back.mode, 0o4755);
+    }
+
+    #[test]
+    fn a_full_report_still_takes_damage() {
+        let mut report = CheckReport::default();
+        assert!(report.is_clean() && report.is_crash_safe());
+        for n in 0..CheckReport::MAX_PROBLEMS + 3 {
+            report.add(ProblemKind::Leftover, format!("leak {n}"));
+        }
+        assert!(report.is_crash_safe() && !report.is_clean());
+        report.add(ProblemKind::Damage, "broken");
+        assert_eq!(report.problems.len(), CheckReport::MAX_PROBLEMS);
+        assert!(!report.is_crash_safe());
     }
 
     #[test]

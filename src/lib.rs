@@ -55,3 +55,5 @@ pub mod alloc;
 pub mod error;
 pub mod fs;
 pub mod io;
+#[cfg(feature = "testkit")]
+pub mod testkit;

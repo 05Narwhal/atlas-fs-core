@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `FileSystemWrite::set_mode`, `set_owner` and `check`; `NewFile::unix` (`UnixMeta`), `WriteSupport::unix`, `CheckReport`.
+- Feature `testkit`: a device that loses power, crash-cut runs, the standard write operations and the `expect.json` for outside checkers.
+
 ## 26.0.3-a
 
 Write interface: BlockTarget, WritableSlice, MemTarget, FileTarget, FileSystemWrite, and a bitmap allocator.

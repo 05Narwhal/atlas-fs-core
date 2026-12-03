@@ -36,16 +36,20 @@ assert!(source.read_at(6, &mut buf).is_err());
 
 The other `atlas-*` crates follow exactly this shape, so they make good examples.
 
+## Testing a writer
+
+The `testkit` feature (for dev-dependencies) holds what a writer built on these traits is tried with: `testkit::CutDevice`, a target that loses power after a number of writes (failing, dropping silently or tearing a write); `testkit::run_crash_cuts`, which cuts one operation at up to 64 points and hands each image to your check; and `testkit::ops`, the standard operations with the files they must leave, a read-back (`verify`) and an `expect.json` for an outside checker.
+
 ## Dependencies
 
-One: `thiserror`. No `unsafe`.
+`thiserror`, and `sha2` with the `testkit` feature. No `unsafe`.
 
 ## Safety and robustness
 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
+- **Writes are explicit.** The readers' traits never write. Writing happens only through a `BlockTarget` the caller opens and hands to a writer.
 
 ## Install
 

@@ -12,8 +12,18 @@ keywords = ["filesystem", "disk", "block-device", "parser", "forensics"]
 categories = ["filesystem", "parser-implementations"]
 authors = ["Julian A. Loy"]
 
+[features]
+# The bar a writer's tests have to meet: a device that loses power, crash-cut
+# runs, the standard operations and the expect.json for outside checkers.
+testkit = ["dep:sha2"]
+
 [dependencies]
 thiserror = "2"
+# Test kit only: the digests of expect.json.
+sha2 = { version = "0.11", default-features = false, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.rust]
 unsafe_code = "forbid"
