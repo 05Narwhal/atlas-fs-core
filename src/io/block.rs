@@ -380,6 +380,14 @@ impl BlockTarget for MemTarget {
         let size =
             usize::try_from(len).map_err(|_| Error::unsupported("a memory target that large"))?;
         let mut guard = self.lock(IoContext::Write { offset: 0, len })?;
+        // Reserve first: a length that cannot be allocated is an error, not an abort.
+        let extra = size.saturating_sub(guard.len());
+        guard.try_reserve_exact(extra).map_err(|e| {
+            Error::io(
+                IoContext::Write { offset: 0, len },
+                std::io::Error::other(e),
+            )
+        })?;
         guard.resize(size, 0);
         self.len.store(len, Ordering::Release);
         Ok(())
@@ -412,6 +420,15 @@ mod tests {
         assert!(is_oob(t.read_at(90, &mut [0u8; 10])));
         t.set_len(0).unwrap();
         assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn mem_target_set_len_with_an_impossible_length_fails_and_changes_nothing() {
+        let t = target(100);
+        assert!(t.set_len(u64::MAX).is_err());
+        assert!(t.set_len(u64::MAX / 2).is_err());
+        assert_eq!(t.len(), 100);
+        assert_eq!(t.snapshot().len(), 100);
     }
 
     #[test]
