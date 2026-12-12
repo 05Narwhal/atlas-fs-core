@@ -14,6 +14,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, IoContext, Result};
 use crate::io::block::{BlockSource, BlockTarget, check_range};
@@ -142,7 +143,7 @@ fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> 
 pub struct FileTarget {
     file: File,
     path: PathBuf,
-    len: u64,
+    len: AtomicU64,
 }
 
 impl FileTarget {
@@ -176,7 +177,7 @@ impl FileTarget {
         Ok(Self {
             file,
             path: path.to_path_buf(),
-            len: meta.len(),
+            len: AtomicU64::new(meta.len()),
         })
     }
 
@@ -188,7 +189,7 @@ impl FileTarget {
 
 impl BlockSource for FileTarget {
     fn len(&self) -> u64 {
-        self.len
+        self.len.load(Ordering::Acquire)
     }
 
     fn sector_size(&self) -> u32 {
@@ -196,7 +197,7 @@ impl BlockSource for FileTarget {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        check_range(offset, buf.len(), self.len)?;
+        check_range(offset, buf.len(), self.len.load(Ordering::Acquire))?;
         if buf.is_empty() {
             return Ok(());
         }
@@ -208,13 +209,27 @@ impl BlockSource for FileTarget {
 
 impl BlockTarget for FileTarget {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        check_range(offset, buf.len(), self.len)?;
+        check_range(offset, buf.len(), self.len.load(Ordering::Acquire))?;
         if buf.is_empty() {
             return Ok(());
         }
         let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
         write_all_at(&self.file, buf, offset)
             .map_err(|e| Error::io(IoContext::Write { offset, len }, e))
+    }
+
+    fn set_len(&self, len: u64) -> Result<()> {
+        self.file.set_len(len).map_err(|e| {
+            Error::io(
+                IoContext::Path {
+                    op: "resizing",
+                    path: self.path.clone(),
+                },
+                e,
+            )
+        })?;
+        self.len.store(len, Ordering::Release);
+        Ok(())
     }
 
     fn flush(&self) -> Result<()> {
@@ -279,6 +294,21 @@ fn write_all_at(_file: &File, _buf: &[u8], _offset: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_set_len_cuts_and_grows_the_file() {
+        let tmp = temp_file(&pattern(10_000));
+        let t = FileTarget::open(&tmp.0).unwrap();
+        t.set_len(4_000).unwrap();
+        assert_eq!(t.len(), 4_000);
+        assert_eq!(std::fs::metadata(&tmp.0).unwrap().len(), 4_000);
+        t.set_len(6_000).unwrap();
+        t.write_at(5_990, &[7; 10]).unwrap();
+        let mut buf = [1u8; 10];
+        t.read_at(4_000, &mut buf).unwrap();
+        assert_eq!(buf, [0; 10]);
+        assert!(t.write_at(5_995, &[1; 10]).is_err());
+    }
 
     #[test]
     fn target_write_read_back_and_never_grows() {

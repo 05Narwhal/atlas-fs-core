@@ -8,6 +8,7 @@
 //! over it, then a [`Slice`] per partition. Every partition of a disk then
 //! shares one cache keyed by the base source's chunks.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Error, IoContext, Result};
@@ -188,6 +189,15 @@ pub trait BlockTarget: BlockSource {
     /// Durable barrier: every write that returned before this call is on the
     /// medium when it returns.
     fn flush(&self) -> Result<()>;
+
+    /// Makes the target exactly `len` bytes: new bytes read as zeros, bytes
+    /// past `len` are cut. For an image file a writer must leave ending at a
+    /// given sector (a write-once UDF image ends at its last VAT). A device
+    /// has a fixed size and refuses; so does a slice. Reads and writes after
+    /// it see the new length.
+    fn set_len(&self, _len: u64) -> Result<()> {
+        Err(Error::unsupported("changing the length of this target"))
+    }
 }
 
 /// A writable sub-range of a [`BlockTarget`], such as one partition.
@@ -270,16 +280,17 @@ impl BlockTarget for WritableSlice {
 /// into an I/O error, not a panic.
 pub struct MemTarget {
     bytes: Mutex<Vec<u8>>,
-    len: u64,
+    len: AtomicU64,
 }
 
 impl MemTarget {
-    /// `bytes` as a target with 512-byte sectors. The length is fixed here.
+    /// `bytes` as a target with 512-byte sectors. The length is what `bytes`
+    /// holds until [`BlockTarget::set_len`] changes it.
     pub fn new(bytes: Vec<u8>) -> Self {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         Self {
             bytes: Mutex::new(bytes),
-            len,
+            len: AtomicU64::new(len),
         }
     }
 
@@ -309,18 +320,18 @@ impl MemTarget {
 
     /// Start index of a checked range, as `usize`.
     fn index(&self, offset: u64, len: usize) -> Result<usize> {
-        check_range(offset, len, self.len)?;
+        check_range(offset, len, self.len.load(Ordering::Acquire))?;
         usize::try_from(offset).map_err(|_| Error::OutOfBounds {
             offset,
             len: u64::try_from(len).unwrap_or(u64::MAX),
-            size: self.len,
+            size: self.len.load(Ordering::Acquire),
         })
     }
 }
 
 impl BlockSource for MemTarget {
     fn len(&self) -> u64 {
-        self.len
+        self.len.load(Ordering::Acquire)
     }
 
     fn sector_size(&self) -> u32 {
@@ -337,7 +348,7 @@ impl BlockSource for MemTarget {
             .ok_or(Error::OutOfBounds {
                 offset,
                 len,
-                size: self.len,
+                size: self.len.load(Ordering::Acquire),
             })?;
         buf.copy_from_slice(src);
         Ok(())
@@ -355,13 +366,22 @@ impl BlockTarget for MemTarget {
             .ok_or(Error::OutOfBounds {
                 offset,
                 len,
-                size: self.len,
+                size: self.len.load(Ordering::Acquire),
             })?;
         dst.copy_from_slice(buf);
         Ok(())
     }
 
     fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_len(&self, len: u64) -> Result<()> {
+        let size =
+            usize::try_from(len).map_err(|_| Error::unsupported("a memory target that large"))?;
+        let mut guard = self.lock(IoContext::Write { offset: 0, len })?;
+        guard.resize(size, 0);
+        self.len.store(len, Ordering::Release);
         Ok(())
     }
 }
@@ -372,6 +392,33 @@ mod tests {
 
     fn target(len: usize) -> Arc<MemTarget> {
         Arc::new(MemTarget::new(vec![0u8; len]))
+    }
+
+    #[test]
+    fn mem_target_set_len_grows_with_zeros_and_cuts() {
+        let t = target(100);
+        t.write_at(90, &[5; 10]).unwrap();
+        t.set_len(200).unwrap();
+        assert_eq!(t.len(), 200);
+        t.write_at(190, &[6; 10]).unwrap();
+        let mut buf = [9u8; 20];
+        t.read_at(90, &mut buf).unwrap();
+        assert_eq!(&buf[..10], &[5; 10]);
+        assert_eq!(&buf[10..], &[0; 10]);
+        t.set_len(95).unwrap();
+        assert_eq!(t.len(), 95);
+        assert_eq!(t.snapshot().len(), 95);
+        assert!(is_oob(t.write_at(90, &[1; 10])));
+        assert!(is_oob(t.read_at(90, &mut [0u8; 10])));
+        t.set_len(0).unwrap();
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn a_slice_refuses_set_len() {
+        let t = target(100);
+        let slice = WritableSlice::new(t, 10, 50).unwrap();
+        assert!(slice.set_len(20).is_err());
     }
 
     #[test]
