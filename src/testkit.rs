@@ -204,6 +204,24 @@ impl BlockTarget for CutDevice {
             CutMode::DropSilently | CutMode::TearSector => Ok(()),
         }
     }
+
+    /// A length change counts as one write (a point of failure of its own).
+    /// Once the power is cut it fails, or is silently dropped: the medium
+    /// keeps its length, and a later write past that length fails as it would
+    /// on any target.
+    fn set_len(&self, len: u64) -> Result<()> {
+        let mut state = self.state();
+        let number = state.writes;
+        state.writes += 1;
+        if number < self.after {
+            return self.inner.set_len(len);
+        }
+        state.cut = true;
+        match self.mode {
+            CutMode::Fail => Err(Self::power_cut(len, 0)),
+            CutMode::DropSilently | CutMode::TearSector => Ok(()),
+        }
+    }
 }
 
 /// The points of failure for an operation of `writes` writes: how many writes
@@ -870,6 +888,27 @@ mod tests {
 
     fn medium() -> Arc<MemTarget> {
         Arc::new(MemTarget::new(vec![0u8; 8192]))
+    }
+
+    #[test]
+    fn a_length_change_is_a_write_of_its_own() {
+        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+            let mem = medium();
+            let device = CutDevice::new(mem.clone(), 1, mode);
+            device.write_at(0, &[1; 512]).unwrap();
+            // The second operation is the length change: it is the cut one.
+            let grown = device.set_len(16384);
+            assert_eq!(grown.is_err(), mode == CutMode::Fail, "{mode:?}");
+            assert!(device.is_cut());
+            assert_eq!(mem.len(), 8192, "the medium keeps its length");
+            assert_eq!(device.writes(), 2);
+        }
+        let mem = medium();
+        let device = CutDevice::new(mem.clone(), 5, CutMode::Fail);
+        device.set_len(16384).unwrap();
+        assert_eq!(device.len(), 16384);
+        device.write_at(16000, &[9; 384]).unwrap();
+        assert!(!device.is_cut());
     }
 
     #[test]
