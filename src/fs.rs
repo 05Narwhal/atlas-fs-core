@@ -2317,4 +2317,11 @@ pub trait LockedVolume: Send + Sync {
     /// by the hardware of the Mac that wrote it). The implementation keeps
     /// no copy of `password`.
     fn unlock(&self, password: &str) -> Result<Arc<dyn FileSystem>>;
+
+    /// The cipher this volume is encrypted with, in the format's own words ("aes-xts-plain64", "AES-256-XTS"),
+    /// for a properties page. Known from the header for most formats and after a successful
+    /// [`Self::unlock`] for the rest; `None` when it is not known (yet). Answers from memory.
+    fn cipher(&self) -> Option<String> {
+        None
+    }
 }
