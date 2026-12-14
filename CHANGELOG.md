@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 26.1.1-a
 
+- Version moves to 26.1.1-a with the rest of the atlas crates (no licence change: MIT OR Apache-2.0).
 - `FileSystemWrite::set_mode`, `set_owner` and `check`; `NewFile::unix` (`UnixMeta`), `WriteSupport::unix`, `CheckReport`.
 - Feature `testkit`: a device that loses power, crash-cut runs, the standard write operations and the `expect.json` for outside checkers.
 
