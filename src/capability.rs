@@ -636,7 +636,10 @@ fn updating() -> bool {
 pub fn sync_block(path: &Path, id: &str, rendered: &str) -> Result<(), String> {
     let open = format!("<!-- capabilities:{id} -->");
     let close = format!("<!-- /capabilities:{id} -->");
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A checkout with CRLF line ends holds the same text.
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .replace("\r\n", "\n");
     let wanted = format!("{open}\n{rendered}{close}");
     let current = match (text.find(&open), text.find(&close)) {
         (Some(start), Some(end)) if end > start => text.get(start..end.saturating_add(close.len())),
@@ -667,7 +670,7 @@ pub fn sync_block(path: &Path, id: &str, rendered: &str) -> Result<(), String> {
 /// # Errors
 /// The text is out of date, or the file cannot be read or written.
 pub fn sync_file(path: &Path, rendered: &str) -> Result<(), String> {
-    if std::fs::read_to_string(path).is_ok_and(|text| text == rendered) {
+    if std::fs::read_to_string(path).is_ok_and(|text| text.replace("\r\n", "\n") == rendered) {
         return Ok(());
     }
     if !updating() {
@@ -783,6 +786,15 @@ mod tests {
         )
         .unwrap();
         assert!(sync_block(&path, "demo", "rows\n").is_ok());
+        std::fs::write(
+            &path,
+            "# T\r\n<!-- capabilities:demo -->\r\nrows\r\n<!-- /capabilities:demo -->\r\n",
+        )
+        .unwrap();
+        assert!(
+            sync_block(&path, "demo", "rows\n").is_ok(),
+            "CRLF checkouts match"
+        );
         assert!(sync_block(&path, "demo", "other\n").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
