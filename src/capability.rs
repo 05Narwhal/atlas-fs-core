@@ -481,9 +481,13 @@ pub fn validate(caps: &Capabilities) -> Vec<String> {
     problems
 }
 
-fn cell_text(cell: Option<&Cell>) -> String {
+fn cell_text(cell: Option<&Cell>, other: Option<&Cell>) -> String {
     let Some(cell) = cell else {
-        return "unknown".to_string();
+        // A feature the format does not have is absent on both sides.
+        return match other {
+            Some(other) if other.level == Level::NotApplicable => "n/a".to_string(),
+            _ => "-".to_string(),
+        };
     };
     let mut text = cell.level.label().to_string();
     if !cell.proof.is_empty() {
@@ -518,8 +522,8 @@ pub fn render_table(caps: &Capabilities) -> String {
             out.push_str(&format!(
                 "| {} | {} | {} |\n",
                 feature.label(),
-                cell_text(caps.cell(feature, false)),
-                cell_text(caps.cell(feature, true))
+                cell_text(caps.cell(feature, false), caps.cell(feature, true)),
+                cell_text(caps.cell(feature, true), caps.cell(feature, false))
             ));
         }
     }
@@ -595,7 +599,7 @@ pub fn render_matrix(all: &[&Capabilities]) -> String {
                 caps.name,
                 if write { "write" } else { "read" },
                 cell.feature.label(),
-                cell_text(Some(cell))
+                cell_text(Some(cell), None)
             ));
         }
     }
@@ -735,8 +739,8 @@ mod tests {
     #[test]
     fn the_table_shows_both_sides_the_limits_and_the_name_rule() {
         let table = render_table(&CAPS);
-        assert!(table.contains("| Create | unknown | generated images (`release:Demo`) |"));
-        assert!(table.contains("| Journal | unknown | partial: replay only |"));
+        assert!(table.contains("| Create | - | generated images (`release:Demo`) |"));
+        assert!(table.contains("| Journal | - | partial: replay only |"));
         assert!(table.contains("- no volumes over 2 TiB"));
         assert!(table.contains("Names: up to 255 bytes, UTF-8; refused: NUL and /."));
     }
