@@ -404,18 +404,28 @@ impl Capabilities {
         self.cell(feature, write).map(|cell| cell.level)
     }
 
-    /// True when the crate can open the format at all.
+    /// True when the crate can open the format at all: some read cell works
+    /// (a layer has no folders to browse, only content to unlock).
     #[must_use]
     pub fn can_read(&self) -> bool {
-        self.level(Feature::Browse, false).is_some_and(Level::works)
+        self.read.iter().any(|cell| cell.level.works())
     }
 
-    /// True when the crate has a writer: it creates or overwrites.
+    /// True when the crate has a writer: some write operation works (create,
+    /// rename, remove, overwrite or a format-specific one).
     #[must_use]
     pub fn can_write(&self) -> bool {
-        [Feature::Create, Feature::Overwrite]
-            .iter()
-            .any(|feature| self.level(*feature, true).is_some_and(Level::works))
+        self.write.iter().any(|cell| {
+            cell.level.works()
+                && matches!(
+                    cell.feature,
+                    Feature::Create
+                        | Feature::Rename
+                        | Feature::Remove
+                        | Feature::Overwrite
+                        | Feature::Other(_)
+                )
+        })
     }
 
     /// Every cell with something missing, as `(on the write side, cell)`,
@@ -715,6 +725,14 @@ mod tests {
         assert!(problems.iter().any(|p| p.contains("which part")));
         assert!(problems.iter().any(|p| p.contains("listed twice")));
         assert!(problems.iter().any(|p| p.contains("must start with")));
+    }
+
+    #[test]
+    fn a_layer_reads_by_unlocking_and_writes_by_overwriting() {
+        const R: &[Cell] = &[Cell::new(Feature::Password, Level::Implemented)];
+        const W: &[Cell] = &[Cell::new(Feature::Overwrite, Level::Implemented)];
+        let caps = Capabilities::new("l", "L", Kind::Layer, R, W);
+        assert!(caps.can_read() && caps.can_write() && validate(&caps).is_empty());
     }
 
     #[test]
