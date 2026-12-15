@@ -52,6 +52,7 @@
 )]
 
 pub mod alloc;
+pub mod capability;
 pub mod error;
 pub mod fs;
 pub mod io;

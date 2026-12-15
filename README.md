@@ -36,6 +36,10 @@ assert!(source.read_at(6, &mut buf).is_err());
 
 The other `atlas-*` crates follow exactly this shape, so they make good examples.
 
+## Describing a crate
+
+`capability::Capabilities` is the `const` each format crate exports: the features it reads and writes, each with how well it is known (not applicable, not supported, partial, implemented, generated images, real images, real devices) and where the proof is. `capability::validate` checks a description, `render_table` makes the table for a README, and `sync_block` is the test that fails when the README has not followed the code.
+
 ## Testing a writer
 
 The `testkit` feature (for dev-dependencies) holds what a writer built on these traits is tried with: `testkit::CutDevice`, a target that loses power after a number of writes (failing, dropping silently or tearing a write); `testkit::run_crash_cuts`, which cuts one operation at up to 64 points and hands each image to your check; and `testkit::ops`, the standard operations with the files they must leave, a read-back (`verify`) and an `expect.json` for an outside checker.

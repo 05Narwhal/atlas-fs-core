@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `capability`: what a format crate can do as static data (`Capabilities`, `Cell`, `Feature`, `Level`, `NameRule`), read and write kept apart, every cell with how it is known and its proof; `validate`, `render_table`, `render_matrix` and `sync_block` / `sync_file` for the generated README tables and `docs/capabilities.md` (Y5 A1). Additive.
+
 ## 26.1.1-a
 
 - Version moves to 26.1.1-a with the rest of the atlas crates (no licence change: MIT OR Apache-2.0).
