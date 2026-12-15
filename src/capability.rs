@@ -563,16 +563,24 @@ pub fn render_table(caps: &Capabilities) -> String {
 }
 
 fn side_summary(caps: &Capabilities, write: bool) -> String {
-    let feature = if write {
-        Feature::Create
-    } else {
-        Feature::Browse
-    };
-    match caps.level(feature, write) {
-        Some(level) => level.label().to_string(),
-        None if write => "no writer".to_string(),
-        None => "not supported".to_string(),
+    let cells = if write { caps.write } else { caps.read };
+    // The best a side does: a layer has no folders to browse, so the summary
+    // looks at every cell rather than at one feature.
+    if let Some(best) = cells
+        .iter()
+        .map(|cell| cell.level)
+        .filter(|level| level.works())
+        .max()
+    {
+        return best.label().to_string();
     }
+    if cells.iter().any(|cell| cell.level == Level::Partial) {
+        return "partial".to_string();
+    }
+    if write && cells.is_empty() {
+        return "no writer".to_string();
+    }
+    "not supported".to_string()
 }
 
 /// The page `docs/capabilities.md` shows: one summary row per described
