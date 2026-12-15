@@ -58,3 +58,4 @@ pub mod fs;
 pub mod io;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod verify;

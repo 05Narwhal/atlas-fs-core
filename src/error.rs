@@ -112,6 +112,17 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    /// Reading a file back after it was written did not give what was written
+    /// ([`crate::verify`]). The job stops and names the file; the file is left
+    /// as it is on the volume.
+    #[error("verification after writing failed for {name}: {reason}")]
+    VerifyFailed {
+        /// The file's name.
+        name: String,
+        /// What differed (the length, or the contents).
+        reason: Cow<'static, str>,
+    },
+
     /// The volume or image cannot be written, and `reason` says why in words
     /// the app can show ("hardware locked", "journal needs replay").
     #[error("read-only: {reason}")]
