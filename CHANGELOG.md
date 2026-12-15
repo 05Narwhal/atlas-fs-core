@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `FileSystem::link_count`, `volume_uuid` (with `VolumeUuid`), `health` (with `VolumeHealth`, `HealthFlag`, `WriteVerdict`) and `capabilities`, all defaulted (`None`, `Ok(None)`, unknown, `None`); the default health is never "writable". The rule that a volume in a state that forbids writing is `Error::ReadOnly`, not `Unsupported`, is written on both variants; `FileSystemWrite::batch` now says what each writer does (Y5 A4). Additive.
 - `verify`: verify after write, the read-back half of the write contract (`Tee` and `Fingerprinter` fingerprint the source as it streams out, `read_back` fingerprints the node on the committed volume, `Fingerprint::check` and the new `Error::VerifyFailed` name the file that differs, `VerifyPolicy` says when it runs) (Y5 A2). Additive.
 - `capability`: what a format crate can do as static data (`Capabilities`, `Cell`, `Feature`, `Level`, `NameRule`), read and write kept apart, every cell with how it is known and its proof; `validate`, `render_table`, `render_matrix` and `sync_block` / `sync_file` for the generated README tables and `docs/capabilities.md` (Y5 A1). Additive.
 

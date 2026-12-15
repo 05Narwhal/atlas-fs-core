@@ -51,6 +51,7 @@ pub enum Error {
     Corrupt(#[from] Corruption),
 
     /// The format, or a feature of it, is recognised but not supported yet.
+    /// Not for a volume whose state forbids writing: that is [`Error::ReadOnly`].
     #[error("not supported: {0}")]
     Unsupported(Cow<'static, str>),
 
@@ -125,6 +126,14 @@ pub enum Error {
 
     /// The volume or image cannot be written, and `reason` says why in words
     /// the app can show ("hardware locked", "journal needs replay").
+    ///
+    /// **The rule:** a volume in a state that forbids writing (dirty, not
+    /// cleanly unmounted, hibernated, an unreplayed journal or log, a
+    /// read-only flag) is `ReadOnly`; the user can fix it (run First Aid,
+    /// shut Windows down fully). A format that lacks a feature, or a feature
+    /// the writer does not build, is [`Error::Unsupported`]. The app tells
+    /// "not writable now" from "this format cannot" by the variant, not by
+    /// matching text; `FileSystem::health` gives the same answer before a write.
     #[error("read-only: {reason}")]
     ReadOnly {
         /// Why writing is refused.

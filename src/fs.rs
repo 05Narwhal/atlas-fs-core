@@ -611,6 +611,121 @@ pub struct VolumeIdentity {
     pub change: [u8; 16],
 }
 
+/// A volume's own number, for display and for matching a volume across
+/// mounts ([`FileSystem::volume_uuid`]). Kept apart from
+/// [`VolumeIdentity::id`], which is a search-index key and may be a hash.
+/// Two volumes cloned from one image share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum VolumeUuid {
+    /// A 128-bit UUID (ext, XFS, Btrfs, F2FS, APFS, UDF's volume set, GPT-style).
+    Uuid([u8; 16]),
+    /// A 32-bit serial (the FAT boot sector's, HFS+'s, exFAT's).
+    Serial32(u32),
+    /// A 64-bit serial (the NTFS volume serial).
+    Serial64(u64),
+}
+
+impl std::fmt::Display for VolumeUuid {
+    /// A UUID as 8-4-4-4-12 lowercase hex, a 32-bit serial as `XXXX-XXXX`
+    /// (the form Windows shows for FAT), a 64-bit serial as 16 hex digits.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VolumeUuid::Uuid(b) => {
+                for (i, byte) in b.iter().enumerate() {
+                    if matches!(i, 4 | 6 | 8 | 10) {
+                        f.write_str("-")?;
+                    }
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+            VolumeUuid::Serial32(n) => write!(f, "{:04X}-{:04X}", n >> 16, n & 0xFFFF),
+            VolumeUuid::Serial64(n) => write!(f, "{n:016X}"),
+        }
+    }
+}
+
+/// One thing wrong or notable about a volume's state, from what mounting
+/// already read ([`FileSystem::health`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HealthFlag {
+    /// Not cleanly unmounted (a dirty flag, or no clean-unmount checkpoint).
+    Dirty,
+    /// Hibernated or fast-restart state that the host OS will resume from.
+    Hibernated,
+    /// A journal or log holds changes that were not replayed.
+    UnreplayedJournal,
+    /// The volume recorded errors (an error flag, a failed checkpoint).
+    ErrorsRecorded,
+    /// A feature this engine cannot write safely is switched on.
+    ReadOnlyFeature,
+    /// A cut-off write the format repairs when it is mounted for writing.
+    Unfinished,
+    /// The format cannot tell.
+    Unknown,
+}
+
+/// Whether the volume may be written in the state it is in
+/// ([`FileSystem::health`]). This is about the volume, not the format: a
+/// format with no writer at all is not a verdict, it is the absence of
+/// [`FileSystem::writer`] and of a writable mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WriteVerdict {
+    /// Nothing known: the format does not say. Never treat this as writable.
+    Unknown,
+    /// Writing is allowed as the volume is.
+    Allowed,
+    /// Writing is allowed once the journal or log is replayed, which the
+    /// writer does itself when it mounts (HFS+, ext).
+    AllowedAfterReplay,
+    /// A write mount would refuse, with [`Error::ReadOnly`]; the flag says why.
+    Refused(HealthFlag),
+}
+
+/// What mounting learned about a volume's state ([`FileSystem::health`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VolumeHealth {
+    /// What is wrong or notable, empty for a clean volume.
+    pub flags: Vec<HealthFlag>,
+    /// Whether a write mount would accept the volume.
+    pub write: WriteVerdict,
+}
+
+impl VolumeHealth {
+    /// A format that reports nothing: no flags, [`WriteVerdict::Unknown`].
+    pub fn unknown() -> Self {
+        Self {
+            flags: Vec::new(),
+            write: WriteVerdict::Unknown,
+        }
+    }
+
+    /// A clean volume that may be written.
+    pub fn clean() -> Self {
+        Self {
+            flags: Vec::new(),
+            write: WriteVerdict::Allowed,
+        }
+    }
+
+    /// A volume with `flags` and the verdict `write`.
+    pub fn new(flags: Vec<HealthFlag>, write: WriteVerdict) -> Self {
+        Self { flags, write }
+    }
+
+    /// A volume that a write mount refuses because of `flag`.
+    pub fn refused(flag: HealthFlag) -> Self {
+        Self {
+            flags: vec![flag],
+            write: WriteVerdict::Refused(flag),
+        }
+    }
+}
+
 /// Most folders [`default_scan`] queues before it gives up.
 pub const MAX_SCAN_FOLDERS: u64 = 50_000_000;
 
@@ -845,6 +960,43 @@ pub trait FileSystem: Send + Sync + 'static {
     /// The volume's identity and change marker. Answers from memory.
     /// `None` when the volume has none or may change while open (the host).
     fn identity(&self) -> Option<VolumeIdentity> {
+        None
+    }
+
+    /// The volume's own UUID or serial for display and for matching a volume
+    /// across mounts. Answers from memory. `None` (the default) when the
+    /// format has none or the reader does not read it. Unlike
+    /// [`Self::identity`] it is not a search-index key and says nothing about
+    /// change.
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        None
+    }
+
+    /// How many names (hard links) `node` has. `Ok(None)` (the default): the
+    /// format has no hard links, or this reader does not count them. Folder
+    /// links (HFS+) are not counted.
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        let _ = node;
+        Ok(None)
+    }
+
+    /// What mounting learned about the volume's state and whether a write
+    /// mount would accept it, before the user asks for a write. Answers from
+    /// what mounting already read (no I/O). The default is
+    /// [`VolumeHealth::unknown`], which is not "writable". A write mount that
+    /// refuses a volume in a state that forbids writing says
+    /// [`Error::ReadOnly`] (never [`Error::Unsupported`]); the verdict and the
+    /// refusal share one decision per format.
+    fn health(&self) -> VolumeHealth {
+        VolumeHealth::unknown()
+    }
+
+    /// What this volume's format can do, as the crate describes it. `None`
+    /// (the default) for a filesystem that is not a described format (the
+    /// host, an overlay, a test double). Lets a caller holding only an
+    /// `Arc<dyn FileSystem>` (a snapshot, a volume inside a layer) ask without
+    /// probing again. A wrapper returns its inner volume's.
+    fn capabilities(&self) -> Option<&'static crate::capability::Capabilities> {
         None
     }
 
@@ -1209,6 +1361,18 @@ pub trait FileSystemWrite: Send + Sync {
     ///
     /// The error is `f`'s own when it failed; else the commit's. Files that
     /// `f` saw succeed may be lost when the commit at the end fails.
+    ///
+    /// **What each writer does** (read from the code, Y5 A4). When `f` fails
+    /// or is cancelled, HFS+, APFS and Btrfs still commit what `f` finished,
+    /// then return `f`'s error. NTFS stages creations and renames and commits
+    /// them at the end the same way, but an operation that fails after it began
+    /// to change the volume (a full volume) drops the whole uncommitted group:
+    /// files `f` saw succeed may be gone, and `batch` fails. Every other
+    /// writer (FAT, exFAT, ext, XFS, F2FS, HFS, UDF, AFFS, littlefs) uses this
+    /// default: each operation is its own commit and there is nothing pending,
+    /// so nothing is lost and nothing is atomic across operations. No writer
+    /// promises "all of `f` or none of it". A caller that must know what
+    /// reached the volume looks at the volume (verify-after-write does).
     fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
         f(&Forward(self))
     }
@@ -2128,6 +2292,37 @@ mod tests {
         assert_eq!(summary.entries, 10);
         // Folder 6 fails to open; folder 8 fails after its first entry.
         assert_eq!(summary.skipped, 2);
+    }
+
+    #[test]
+    fn the_y5_additions_default_to_not_known_and_never_to_writable() {
+        let fs = tree();
+        assert_eq!(fs.volume_uuid(), None);
+        assert_eq!(fs.link_count(NodeId(3)).unwrap(), None);
+        assert!(fs.capabilities().is_none());
+        let health = fs.health();
+        assert!(health.flags.is_empty());
+        assert_eq!(health.write, WriteVerdict::Unknown);
+        assert_ne!(health.write, WriteVerdict::Allowed);
+        let refused = VolumeHealth::refused(HealthFlag::Dirty);
+        assert_eq!(refused.write, WriteVerdict::Refused(HealthFlag::Dirty));
+        assert_eq!(refused.flags, vec![HealthFlag::Dirty]);
+        assert_eq!(VolumeHealth::clean().write, WriteVerdict::Allowed);
+    }
+
+    #[test]
+    fn volume_uuid_displays_in_the_form_users_know() {
+        let u = VolumeUuid::Uuid([
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ]);
+        assert_eq!(u.to_string(), "12345678-9abc-def0-0123-456789abcdef");
+        assert_eq!(VolumeUuid::Serial32(0xA1B2_03C4).to_string(), "A1B2-03C4");
+        assert_eq!(VolumeUuid::Serial32(0x5).to_string(), "0000-0005");
+        assert_eq!(
+            VolumeUuid::Serial64(0x0123_4567_89AB_CDEF).to_string(),
+            "0123456789ABCDEF"
+        );
     }
 
     #[test]

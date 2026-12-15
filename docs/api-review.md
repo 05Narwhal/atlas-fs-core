@@ -1,6 +1,6 @@
 # atlas-fs-core API review (P5)
 
-Written for unit A3 of Disk Atlas Y5, 2026-12-15. Nothing in this file is built. Julian chooses what Y5 builds (the question at the end); the rest waits.
+Written for unit A3 of Disk Atlas Y5, 2026-12-15. **Julian chose the additive set (2026-12-15, ask e12151754432ee): items 1, 2, 3, 7 and 9 and the written write semantics of item 5. Built in unit A4 (fs-core); each crate's implementation is a unit of the lane that owns it. Items 4, 6 and 8, and a transaction type, wait for Y6.**
 
 **Method.** Read `fs.rs`, `error.rs`, `capability.rs` and `io/`, then the call sites that matter: the `identity`, `link_count`, `security` and `JournalState` users in the filesystem crates, and the refusal sites A2 listed. Cells that the capability matrix marks "lane N audits" or "lane L audits" are not findings here.
 
@@ -45,9 +45,19 @@ So the order is: defaulted trait methods first, new types second, new fields on 
 
 ## 5. A write transaction
 
-- **Today.** `FileSystemWrite::batch(f)` (`fs.rs:1212`): "a format that can commit many creations together"; default runs `f` once per operation. The semantics differ, and A2's verify-after-write rests on them: HFS+ commits what was finished when the closure fails; APFS and Btrfs flush pending work; NTFS may drop uncommitted work after a failed mutating step; FAT and exFAT have no atomic multi-step commit (they order their writes and repair on mount); CoW formats (APFS, Btrfs) and journaled ones (ext, XFS, HFS+) can promise all or nothing per transaction, with different granularity.
+- **Today (read from the writers, A4).** `FileSystemWrite::batch(f)` (`fs.rs`): the default runs `f` once, each operation its own commit, nothing pending. Four writers override it:
+
+| Writer | When `f` fails or is cancelled | Source |
+|---|---|---|
+| HFS+ | what `f` finished is committed (`flush` always runs), `f`'s error returned | `atlas-hfsplus/src/write.rs` `batch` |
+| APFS | what `f` finished is committed, `f`'s error wins | `atlas-apfs/src/write/volume.rs` `batch` |
+| Btrfs | pending work is flushed at the outermost batch's end (a depth counter), `f`'s error wins | `atlas-btrfs/src/write/volume.rs` `batch` |
+| NTFS | staged creations and renames are committed, **except** that an operation that fails after it began to change the volume drops the whole uncommitted group: files `f` saw succeed can be gone, and `batch` fails (`lost` counter) | `atlas-ntfs/src/write/fs_impl.rs` `batch` |
+| every other writer (FAT, exFAT, ext, XFS, F2FS, HFS, UDF, AFFS, littlefs) | the default: nothing is pending, nothing is lost, nothing is atomic across operations | no override found |
+
+  No writer promises "all of `f` or none of it". The text is now in the `batch` doc comment. FAT and exFAT order their writes and repair on mount; CoW and journaled formats are atomic per commit, with different granularity.
 - **Gap.** No type states "everything in this closure or nothing". Rolling a `Transaction` type into the trait would promise something FAT, exFAT and littlefs-style formats cannot keep, and would touch every writer.
-- **Proposal.** Not a type. First write the per-writer semantics down (a table in each crate's README and `capability.rs`: new `Feature::Atomicity`, level per format, not a bool); then decide. Cheap and additive now: `WriteSupport` or a defaulted `FileSystemWrite::atomicity(&self) -> Atomicity` (`PerOperation`, `PerBatch`, `Ordered`), `#[non_exhaustive]`. Leave a transaction type until at least three writers agree on the contract.
+- **Proposal.** Not a type. The per-writer semantics are written down (the table above and the `batch` doc comment: done in A4). A `Feature::Atomicity` and a defaulted `atomicity()` method were not built: a new `Feature` forces a regenerated README in every crate and a method on `FileSystemWrite` must be forwarded by every wrapper, for a fact the doc already states. Leave a transaction type until at least three writers agree on the contract.
 - **Owner and order.** The table: each lane for its crates, collected by A. **Y6** for a type; the documented semantics belong in Y5 because verify-after-write already depends on them.
 
 ## 6. Async I/O
