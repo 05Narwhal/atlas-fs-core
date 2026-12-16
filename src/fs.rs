@@ -451,6 +451,15 @@ pub enum JournalState {
         /// Why the journal was not replayed.
         reason: String,
     },
+    /// The journal was replayed, but changes newer than that are in a part
+    /// of it that was not read (ext4 fast commits): some files may show an
+    /// older state. The volume is otherwise consistent.
+    Partial {
+        /// Transactions applied.
+        transactions: u32,
+        /// What was not read.
+        reason: String,
+    },
 }
 
 /// What the app shows about a volume.
