@@ -62,6 +62,9 @@ impl EntryFlags {
     /// The Finder's alias bit (`kIsAlias`) is set: the file is a classic
     /// alias whose target is in its `alis` resource.
     pub const ALIAS: Self = Self(1 << 4);
+    /// The filesystem encrypts the entry's content (NTFS EFS). A listing shows it; reading
+    /// the content needs the owner's key, and a writer never changes it.
+    pub const ENCRYPTED: Self = Self(1 << 5);
 
     /// Shift of the Finder label (colour) bits.
     const LABEL_SHIFT: u32 = 8;
@@ -2107,6 +2110,7 @@ mod tests {
             EntryFlags::COMPRESSED,
             EntryFlags::PACKAGE,
             EntryFlags::ALIAS,
+            EntryFlags::ENCRYPTED,
         ];
         // Distinct single bits.
         for (i, a) in all.iter().enumerate() {
