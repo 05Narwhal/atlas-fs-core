@@ -56,6 +56,7 @@ pub mod capability;
 pub mod error;
 pub mod fs;
 pub mod io;
+pub mod repair;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod verify;
