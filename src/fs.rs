@@ -936,6 +936,22 @@ pub trait FileSystem: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The Windows attribute bits of `node` where the format records them (NTFS).
+    /// `Ok(None)` where it records none (the default). A copy uses this to carry
+    /// them; the listing flags say only what the list shows.
+    fn file_attributes(&self, node: NodeId) -> Result<Option<FileAttributes>> {
+        let _ = node;
+        Ok(None)
+    }
+
+    /// The holes of the file data of `node`: byte ranges inside its size that read
+    /// as zeros and take no space, sorted and disjoint ([`NewFile::holes`] takes them
+    /// back). Empty where the file has none, or the format keeps none (the default).
+    fn holes(&self, node: NodeId) -> Result<Vec<Range<u64>>> {
+        let _ = node;
+        Ok(Vec::new())
+    }
+
     /// The volume's snapshots, in no particular order. Empty where the
     /// format has none (the default). May read from disk.
     fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {

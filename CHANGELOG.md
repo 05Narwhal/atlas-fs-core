@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `FileSystem::file_attributes` (Windows attribute bits) and `FileSystem::holes` (the sparse ranges of a file), both defaulted to nothing, so that a copy of a volume's items can carry them (Y5 N5b). Additive.
 - `repair`: repair inside a write (`RepairJournal`, `Saved`): a writer fixes only what the native checker fixes without asking, keeps the old bytes first and says what it did (Y5 M1). Additive.
 - `JournalState::Partial { transactions, reason }`: the journal was replayed but newer changes are in a part that was not read (ext4 fast commits). Additive (the enum is `#[non_exhaustive]`) (Y5 L1).
 - `FileSystem::link_count`, `volume_uuid` (with `VolumeUuid`), `health` (with `VolumeHealth`, `HealthFlag`, `WriteVerdict`) and `capabilities`, all defaulted (`None`, `Ok(None)`, unknown, `None`); the default health is never "writable". The rule that a volume in a state that forbids writing is `Error::ReadOnly`, not `Unsupported`, is written on both variants; `FileSystemWrite::batch` now says what each writer does (Y5 A4). Additive.
