@@ -1047,7 +1047,9 @@ pub struct WriteSupport {
     /// Replace the node's data.
     pub overwrite: Allowed,
     /// Make a hard link to the node, or one more name for it
-    /// ([`FileSystemWrite::link`], [`FileSystemWrite::remove_name`]).
+    /// ([`FileSystemWrite::link`]), and act on one of its names
+    /// ([`FileSystemWrite::remove_name`], [`FileSystemWrite::rename_name`]).
+    /// A format may have the last two and not the first.
     pub links: Allowed,
     /// Write and remove named streams on the node
     /// ([`FileSystemWrite::write_xattr`], [`FileSystemWrite::remove_xattr`]).
@@ -1463,6 +1465,24 @@ pub trait FileSystemWrite: Send + Sync {
         Err(Error::unsupported("removing one name of a linked item"))
     }
 
+    /// Renames or moves the one name `name` in `parent` to `new_name` in
+    /// `new_parent`, the other names of the item staying as they are. For a
+    /// format where every name of a hard link shows as one node, so
+    /// [`Self::rename`] cannot say which is meant; the app calls this in its
+    /// place where [`WriteSupport::links`] is allowed.
+    ///
+    /// The default says `Unsupported`; the caller then uses [`Self::rename`].
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        let _ = (parent, name, new_parent, new_name);
+        Err(Error::unsupported("renaming one name of a linked item"))
+    }
+
     /// A symbolic link `name` in `parent` pointing at `target` (and, with
     /// [`LinkKind::Junction`], an NTFS junction).
     fn create_link(
@@ -1622,6 +1642,15 @@ impl<T: FileSystemWrite + ?Sized> FileSystemWrite for Forward<'_, T> {
     fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.0.remove_name(parent, name)
     }
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        self.0.rename_name(parent, name, new_parent, new_name)
+    }
     fn create_link(
         &self,
         parent: NodeId,
@@ -1754,6 +1783,10 @@ mod tests {
         let mut go = |_: u64| ControlFlow::Continue(());
         assert!(matches!(s.link(n, n, "a"), Err(Error::Unsupported(_))));
         assert!(matches!(s.remove_name(n, "a"), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            s.rename_name(n, "a", n, "b"),
+            Err(Error::Unsupported(_))
+        ));
         assert!(matches!(s.remove_xattr(n, "a"), Err(Error::Unsupported(_))));
         assert!(matches!(
             s.write_xattr(n, "a", &mut empty, 0, &mut go),
