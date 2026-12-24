@@ -31,6 +31,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::error::{Error, IoContext, Result};
 use crate::io::block::{BlockSource, BlockTarget, MemTarget, check_range};
 
+#[cfg(feature = "model")]
+pub mod model;
+
 /// The most points of failure [`run_crash_cuts`] tries.
 pub const MAX_CUTS: usize = 64;
 

@@ -44,13 +44,15 @@ The other `atlas-*` crates follow exactly this shape, so they make good examples
 
 The `testkit` feature (for dev-dependencies) holds what a writer built on these traits is tried with: `testkit::CutDevice`, a target that loses power after a number of writes (failing, dropping silently or tearing a write); `testkit::run_crash_cuts`, which cuts one operation at up to 64 points and hands each image to your check; and `testkit::ops`, the standard operations with the files they must leave, a read-back (`verify`) and an `expect.json` for an outside checker.
 
+The `model` feature adds `testkit::model`: random sequences of writes (make, resize, rename, move, remove, attributes, dates, cancel, remount) run on a writer and on a model of the tree from a saved seed, compared after each step, with the writer's `check` and a fresh reader at the end. A difference is shrunk to a few steps and printed with the command that repeats it. A format implements `model::Format` from its specification.
+
 ## Repair inside a write
 
 `repair` is the contract for the small faults a writer may fix on its own (lost clusters, a stale free count): the caller provides a `RepairJournal` that keeps the old bytes before anything changes, and without one nothing is repaired.
 
 ## Dependencies
 
-`thiserror`, and `sha2` with the `testkit` feature. No `unsafe`.
+`thiserror`, `sha2` with the `testkit` feature and `proptest` with the `model` feature. No `unsafe`.
 
 ## Safety and robustness
 

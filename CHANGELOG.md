@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Feature `model`: `testkit::model`, random sequences of writes run on a writer and on a model of the tree, compared and shrunk (Y6 K1). Test support; adds `proptest` when on.
+
 - `JournalState::ReplayedChanges { redone, undone }`: a log replayed in memory by a format that counts single changes (NTFS). Additive (Y5 N6).
 
 - `FileSystem::file_attributes` (Windows attribute bits) and `FileSystem::holes` (the sparse ranges of a file), both defaulted to nothing, so that a copy of a volume's items can carry them (Y5 N5b). Additive.

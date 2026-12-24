@@ -16,11 +16,15 @@ authors = ["Julian A. Loy"]
 # The bar a writer's tests have to meet: a device that loses power, crash-cut
 # runs, the standard operations and the expect.json for outside checkers.
 testkit = ["dep:sha2"]
+# Random sequences of writes run on a writer and on a model, with shrinking.
+model = ["testkit", "dep:proptest"]
 
 [dependencies]
 thiserror = "2"
 # Test kit only: the digests of expect.json.
 sha2 = { version = "0.11", default-features = false, optional = true }
+# `model` only: generating and shrinking the sequences.
+proptest = { version = "1.12", default-features = false, features = ["std"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
