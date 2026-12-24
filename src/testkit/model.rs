@@ -30,11 +30,17 @@
 //! The environment sets the run: `ATLAS_MODEL_SEED` (the first seed; alone
 //! it runs that one sequence), `ATLAS_MODEL_CASES` (sequences, one per seed)
 //! and `ATLAS_MODEL_STEPS` (the most steps in one).
+//!
+//! An outside checker judges volumes the writer made: `ATLAS_MODEL_OUT=<folder>`
+//! writes the closed volume of the first `ATLAS_MODEL_SAMPLE` sequences (16)
+//! to `<folder>/<format>-seed<seed>.img`. [`run_sampling`] takes the same
+//! as an argument.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -235,6 +241,47 @@ impl Options {
             cases: read("ATLAS_MODEL_CASES").unwrap_or(if seed.is_some() { 1 } else { cases }),
             steps: read("ATLAS_MODEL_STEPS").map_or(STEPS, |n| n.clamp(1, 10_000) as usize),
         }
+    }
+}
+
+/// Which volumes a run keeps for an outside checker.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    /// Where the images go; made if it is not there.
+    pub folder: PathBuf,
+    /// How many of the first sequences leave an image.
+    pub count: u64,
+}
+
+impl Sample {
+    /// What `ATLAS_MODEL_OUT` and `ATLAS_MODEL_SAMPLE` ask for.
+    pub fn from_env() -> Option<Self> {
+        let folder = std::env::var_os("ATLAS_MODEL_OUT")?;
+        let count = std::env::var("ATLAS_MODEL_SAMPLE").ok().map(|value| {
+            #[allow(clippy::expect_used)] // A typo must not quietly keep nothing.
+            value
+                .trim()
+                .parse::<u64>()
+                .expect("ATLAS_MODEL_SAMPLE is a number")
+        });
+        Some(Self {
+            folder: folder.into(),
+            count: count.unwrap_or(16),
+        })
+    }
+
+    /// The file for the sequence of `seed` on the format called `name`.
+    pub fn path(&self, name: &str, seed: u64) -> PathBuf {
+        let name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        self.folder.join(format!("{name}-seed{seed}.img"))
+    }
+
+    fn write(&self, path: &Path, image: &[u8]) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.folder)?;
+        std::fs::write(path, image)
     }
 }
 
@@ -621,6 +668,9 @@ struct Run<'a, F: ?Sized> {
     model: Model,
     log: &'a mut Vec<String>,
     report: Report,
+    /// Keep the closed volume of this sequence.
+    keep: bool,
+    image: Option<Vec<u8>>,
 }
 
 impl<F: Format + ?Sized> Run<'_, F> {
@@ -1244,6 +1294,9 @@ impl<F: Format + ?Sized> Run<'_, F> {
             }
         }
         let free = self.close(&mut fs)?;
+        if self.keep {
+            self.image = Some(self.target.snapshot());
+        }
         self.mount_again(free)?;
         Ok(())
     }
@@ -1255,7 +1308,8 @@ fn case<F: Format + ?Sized>(
     names: &[String],
     steps: &[Step],
     log: &mut Vec<String>,
-) -> Outcome<Report> {
+    keep: bool,
+) -> Outcome<(Report, Option<Vec<u8>>)> {
     log.clear();
     let mut run = Run {
         format,
@@ -1267,9 +1321,11 @@ fn case<F: Format + ?Sized>(
             sequences: 1,
             ..Report::default()
         },
+        keep,
+        image: None,
     };
     match catch_unwind(AssertUnwindSafe(|| run.sequence(steps))) {
-        Ok(Ok(())) => Ok(run.report),
+        Ok(Ok(())) => Ok((run.report, run.image)),
         Ok(Err(message)) => Err(message),
         Err(panic) => {
             let text = panic
@@ -1292,7 +1348,7 @@ fn drop_steps<F: Format + ?Sized>(format: &F, names: &[String], mut steps: Vec<S
         at -= 1;
         let mut fewer = steps.clone();
         fewer.remove(at);
-        if case(format, names, &fewer, &mut lines).is_err() {
+        if case(format, names, &fewer, &mut lines, false).is_err() {
             steps = fewer;
         }
     }
@@ -1325,6 +1381,7 @@ fn one<F: Format + ?Sized>(
     seed: u64,
     steps: usize,
     command: &str,
+    sample: Option<&Sample>,
 ) -> std::result::Result<Report, Box<Failure>> {
     let config = Config {
         cases: 1,
@@ -1337,14 +1394,36 @@ fn one<F: Format + ?Sized>(
     let strategy = sequence(format.block(), names.len(), steps);
     let report = Cell::new(Report::default());
     let log = RefCell::new(Vec::new());
+    let image = RefCell::new(None);
     let result = TestRunner::new(config).run(&strategy, |steps| {
-        let done =
-            case(format, names, &steps, &mut log.borrow_mut()).map_err(TestCaseError::fail)?;
+        let (done, kept) = case(
+            format,
+            names,
+            &steps,
+            &mut log.borrow_mut(),
+            sample.is_some(),
+        )
+        .map_err(TestCaseError::fail)?;
         report.set(done);
+        *image.borrow_mut() = kept;
         Ok(())
     });
     let (message, shrunk) = match result {
-        Ok(()) => return Ok(report.get()),
+        Ok(()) => {
+            if let (Some(sample), Some(image)) = (sample, image.into_inner()) {
+                let path = sample.path(format.name(), seed);
+                if let Err(error) = sample.write(&path, &image) {
+                    return Err(Box::new(Failure {
+                        format: format.name().to_owned(),
+                        seed,
+                        steps: Vec::new(),
+                        message: format!("cannot write {}: {error}", path.display()),
+                        repeat: repeat(command, seed, steps),
+                    }));
+                }
+            }
+            return Ok(report.get());
+        }
         Err(TestError::Fail(reason, shrunk)) => (reason.message().to_owned(), Some(shrunk)),
         Err(TestError::Abort(reason)) => (reason.message().to_owned(), None),
     };
@@ -1352,7 +1431,7 @@ fn one<F: Format + ?Sized>(
     let mut lines = Vec::new();
     let message = shrunk
         .map(|shrunk| drop_steps(format, names, shrunk))
-        .and_then(|shrunk| case(format, names, &shrunk, &mut lines).err())
+        .and_then(|shrunk| case(format, names, &shrunk, &mut lines, false).err())
         .unwrap_or(message);
     Err(Box::new(Failure {
         format: format.name().to_owned(),
@@ -1374,6 +1453,20 @@ pub fn run<F: Format + ?Sized>(
     options: &Options,
     command: &str,
 ) -> std::result::Result<Report, Box<Failure>> {
+    run_sampling(format, options, command, Sample::from_env().as_ref())
+}
+
+/// [`run`], keeping the volumes `sample` asks for.
+///
+/// # Errors
+///
+/// As [`run`], and a volume that cannot be written out.
+pub fn run_sampling<F: Format + ?Sized>(
+    format: &F,
+    options: &Options,
+    command: &str,
+    sample: Option<&Sample>,
+) -> std::result::Result<Report, Box<Failure>> {
     let names = format.names();
     let next = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
@@ -1391,7 +1484,8 @@ pub fn run<F: Format + ?Sized>(
                         break;
                     }
                     let seed = options.seed.wrapping_add(i);
-                    match one(format, &names, seed, options.steps, command) {
+                    let sample = sample.filter(|sample| i < sample.count);
+                    match one(format, &names, seed, options.steps, command, sample) {
                         Ok(report) => total
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
