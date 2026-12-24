@@ -1,6 +1,6 @@
 [package]
 name = "atlas-fs-core"
-version = "26.1.1-a"
+version = "26.2.0-a"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.2.0-a
 
 - Feature `model`: `testkit::model`, random sequences of writes run on a writer and on a model of the tree, compared and shrunk (Y6 K1). Test support; adds `proptest` when on.
 - `testkit::model`: `ATLAS_MODEL_OUT=<folder>` (with `ATLAS_MODEL_SAMPLE`, 16) keeps the closed volume of the first sequences as `<format>-seed<seed>.img` for an outside checker; `run_sampling` takes the same as an argument (Y6 K10).
