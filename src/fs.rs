@@ -638,9 +638,9 @@ pub struct VolumeIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum VolumeUuid {
-    /// A 128-bit UUID (ext, XFS, Btrfs, F2FS, APFS, UDF's volume set, GPT-style).
+    /// A 128-bit UUID (ext, XFS, Btrfs, F2FS, APFS, HFS+, UDF's volume set, GPT-style).
     Uuid([u8; 16]),
-    /// A 32-bit serial (the FAT boot sector's, HFS+'s, exFAT's).
+    /// A 32-bit serial (the FAT boot sector's, exFAT's).
     Serial32(u32),
     /// A 64-bit serial (the NTFS volume serial).
     Serial64(u64),
@@ -699,7 +699,7 @@ pub enum WriteVerdict {
     /// Writing is allowed as the volume is.
     Allowed,
     /// Writing is allowed once the journal or log is replayed, which the
-    /// writer does itself when it mounts (HFS+, ext).
+    /// writer does itself when it mounts (ext).
     AllowedAfterReplay,
     /// A write mount would refuse, with [`Error::ReadOnly`]; the flag says why.
     Refused(HealthFlag),
