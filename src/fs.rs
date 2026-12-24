@@ -2575,6 +2575,17 @@ pub trait LockedVolume: Send + Sync {
     /// no copy of `password`.
     fn unlock(&self, password: &str) -> Result<Arc<dyn FileSystem>>;
 
+    /// The decrypted bytes of the volume, for a caller that looks at them itself: what is inside
+    /// may not be one filesystem (LVM inside LUKS). `None` when the format does not give them out;
+    /// use [`Self::unlock`]. Blocking and failing as `unlock` does, at the same cost.
+    fn unlock_payload(
+        &self,
+        password: &str,
+    ) -> Option<Result<Arc<dyn crate::io::block::BlockSource>>> {
+        let _ = password;
+        None
+    }
+
     /// The cipher this volume is encrypted with, in the format's own words ("aes-xts-plain64", "AES-256-XTS"),
     /// for a properties page. Known from the header for most formats and after a successful
     /// [`Self::unlock`] for the rest; `None` when it is not known (yet). Answers from memory.
