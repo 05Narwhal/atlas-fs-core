@@ -454,6 +454,14 @@ pub enum JournalState {
         /// Why the journal was not replayed.
         reason: String,
     },
+    /// The log was replayed in memory by a format that counts single changes,
+    /// not transactions (NTFS `$LogFile`).
+    ReplayedChanges {
+        /// Logged changes applied.
+        redone: u32,
+        /// Changes of unfinished operations taken back.
+        undone: u32,
+    },
     /// The journal was replayed, but changes newer than that are in a part
     /// of it that was not read (ext4 fast commits): some files may show an
     /// older state. The volume is otherwise consistent.
