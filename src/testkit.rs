@@ -449,7 +449,10 @@ pub mod ops {
     /// The files and folders a volume should hold, by path from the top
     /// folder with `/` between the names.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct Tree(pub BTreeMap<String, Item>);
+    pub struct Tree(
+        /// What is at each path.
+        pub BTreeMap<String, Item>,
+    );
 
     impl Tree {
         /// What is the same in `self` and `other`: what an operation that
@@ -502,11 +505,10 @@ pub mod ops {
             }
         }
 
-        /// The `expect.json` of this tree, as `tools/y4/check-linux.sh
-        /// --expect` and the Windows check queue read it: every file with its
-        /// size and SHA-256, and `absent` as the paths that must not exist.
-        /// `name` is the image's base name, `format` the checker's name for
-        /// the format.
+        /// The `expect.json` of this tree, for an outside checker: every file
+        /// with its size and SHA-256, and `absent` as the paths that must not
+        /// exist. `name` is the image's base name, `format` the checker's name
+        /// for the format.
         pub fn expect_json(&self, name: &str, format: &str, absent: &[String]) -> String {
             let files: Vec<String> = self
                 .0
@@ -590,7 +592,7 @@ pub mod ops {
         pub setup: Vec<Step>,
         /// The operation itself.
         pub steps: Vec<Step>,
-        /// Large: a lane may give it fewer cut runs, or a bigger volume.
+        /// Large: a test may give it fewer cut runs, or a bigger volume.
         pub heavy: bool,
     }
 

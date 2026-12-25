@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! The `FileSystem` trait and its data types.
+//! The `FileSystem` and `FileSystemWrite` traits and their data types.
 //!
 //! A filesystem is a tree of nodes named by [`NodeId`]. Folders are listed
 //! through a [`DirStream`], which fills [`DirBatch`]es: one allocation for
@@ -25,7 +25,10 @@ use crate::io::block::BlockSource;
 ///
 /// An id is only meaningful to the filesystem that produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId(pub u64);
+pub struct NodeId(
+    /// The number itself. Its meaning is the file system's own.
+    pub u64,
+);
 
 /// What a node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -369,7 +372,7 @@ pub trait DirStream: Send {
     fn next_batch(&mut self, out: &mut DirBatch, max: usize) -> Result<DirProgress>;
 }
 
-/// Everything known about one node. Feeds the details pane.
+/// Everything known about one node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
     /// The node described.
@@ -473,7 +476,7 @@ pub enum JournalState {
     },
 }
 
-/// What the app shows about a volume.
+/// What is known about a volume as a whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeInfo {
     /// The volume's name for display.
@@ -486,7 +489,7 @@ pub struct VolumeInfo {
     /// Unused space in bytes, if known.
     pub free_bytes: Option<u64>,
     /// True when the format's files have resource forks (the HFS family).
-    /// The file list shows a Resource fork column only then.
+    /// A caller shows resource fork sizes only then.
     pub resource_forks: bool,
     /// What mounting did with the volume's journal. `None` where the format
     /// has no journal or the reader does not handle one.
@@ -561,7 +564,7 @@ pub struct SnapshotInfo {
 /// Most buckets [`FileSystem::allocation_map`] returns.
 pub const MAX_ALLOCATION_BUCKETS: usize = 4096;
 
-/// How full each slice of a volume is. Feeds the disk strip.
+/// How full each slice of a volume is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocationMap {
     /// First byte of the mount source the buckets cover.
@@ -590,7 +593,7 @@ impl AllocationMap {
 pub struct ScanEntry<'a> {
     /// The node to open or list. For a hard link, the target. A file system
     /// may instead report scan-local ids, valid only as `node` and `parent`
-    /// links within this one scan (`NativeFs` does, from `FIRST_SCAN_ID`);
+    /// links within this one scan (a host file system may do this);
     /// then the entry is reached by walking its names with `lookup`.
     pub node: NodeId,
     /// The folder this entry is listed in.
@@ -750,8 +753,7 @@ impl VolumeHealth {
 pub const MAX_SCAN_FOLDERS: u64 = 50_000_000;
 
 /// Calls in a row that [`default_scan`] lets a folder's stream answer
-/// `More` without adding an entry before it skips the folder. Matches the
-/// app loader's bound.
+/// `More` without adding an entry before it skips the folder.
 pub const MAX_EMPTY_BATCHES: u32 = 64;
 
 /// Entries [`default_scan`] asks a stream for per call.
@@ -844,11 +846,11 @@ pub fn default_scan<F: FileSystem + ?Sized>(
 /// A read-only filesystem.
 ///
 /// Implementations are blocking and re-entrant: any number of threads may
-/// call any method at once. None of these methods may be called on the UI
-/// thread, except [`Self::info`].
+/// call any method at once. Every method but [`Self::info`] may wait on the
+/// disk, so keep them off a thread that must not block.
 pub trait FileSystem: Send + Sync + 'static {
     /// Describes the volume. Answers from memory, with no I/O and no lock
-    /// held across I/O, so it is the one method the UI thread may call.
+    /// held across I/O, so it is safe on a thread that must not block.
     fn info(&self) -> VolumeInfo;
 
     /// The top folder.
@@ -869,7 +871,7 @@ pub trait FileSystem: Send + Sync + 'static {
     fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>>;
 
     /// Where `stream` of `node` lives on disk, in file order, with runs that
-    /// touch on disk merged. Feeds the disk strip's selection marks.
+    /// touch on disk merged.
     ///
     /// Hard links report their target. Empty for an empty stream, and for
     /// content not stored in blocks of its own (data kept inside a metadata
@@ -886,7 +888,7 @@ pub trait FileSystem: Send + Sync + 'static {
 
     /// How full the volume is in up to `buckets` equal slices, clamped to
     /// 1 ..= [`MAX_ALLOCATION_BUCKETS`] and to the volume's allocation units.
-    /// Feeds the disk strip's shading.
+    /// For drawing a map of the volume.
     ///
     /// Reads the volume's whole allocation record (64 MiB of bitmap for a
     /// 2 TB HFS+ volume of 4 KiB blocks), so call it once per volume and keep
@@ -1048,7 +1050,7 @@ pub trait FileSystem: Send + Sync + 'static {
 pub enum Allowed {
     /// The operation can be tried.
     Yes,
-    /// It cannot, for this reason (shown to the person as is).
+    /// It cannot, for this reason (fit to show a person as is).
     No(Cow<'static, str>),
 }
 
@@ -1153,7 +1155,10 @@ pub struct SetTimes {
 /// The Windows `FILE_ATTRIBUTE_*` bits. Formats with other flag sets map what
 /// they have (APFS and HFS+: hidden and read-only) and ignore the rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct FileAttributes(pub u32);
+pub struct FileAttributes(
+    /// The bits, as Windows numbers them.
+    pub u32,
+);
 
 impl FileAttributes {
     /// `FILE_ATTRIBUTE_READONLY`.
@@ -1333,10 +1338,10 @@ pub enum ApplySecurity {
 /// The write side of a filesystem mounted writable.
 ///
 /// Every method takes `&self` and may be called from any thread; an
-/// implementation serialises operations itself. None of them may be called
-/// on the UI thread.
+/// implementation serialises operations itself. They block, so keep them off
+/// a thread that must not.
 pub trait FileSystemWrite: Send + Sync {
-    /// What is allowed here, and why not where it is not (the UI shows the reasons).
+    /// What is allowed here, and why not where it is not.
     fn write_support(&self, node: NodeId) -> WriteSupport;
 
     /// Creates an empty folder `name` inside `parent`.
@@ -1387,7 +1392,7 @@ pub trait FileSystemWrite: Send + Sync {
     /// Recursive delete is the caller's walk.
     fn remove(&self, node: NodeId) -> Result<()>;
 
-    /// Checks a name without writing (the rename field and the drop use it first).
+    /// Checks a name without writing.
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()>;
 
     /// Runs `f` as one batch of creations. A format that can commit many new
@@ -1400,7 +1405,7 @@ pub trait FileSystemWrite: Send + Sync {
     /// The error is `f`'s own when it failed; else the commit's. Files that
     /// `f` saw succeed may be lost when the commit at the end fails.
     ///
-    /// **What each writer does** (read from the code, Y5 A4). When `f` fails
+    /// **What each writer does.** When `f` fails
     /// or is cancelled, HFS+, APFS and Btrfs still commit what `f` finished,
     /// then return `f`'s error. NTFS stages creations and renames and commits
     /// them at the end the same way, but an operation that fails after it began
@@ -1477,9 +1482,9 @@ pub trait FileSystemWrite: Send + Sync {
         Err(Error::unsupported("hard links"))
     }
 
-    /// Removes the one name `name` in `parent`, the name the person reached
-    /// the item by; the item and its data go with the last name. A format
-    /// with hard links implements this, and the app calls it in place of
+    /// Removes the one name `name` in `parent`, the name the item was reached
+    /// by; the item and its data go with the last name. A format with hard
+    /// links implements this, and a caller uses it in place of
     /// [`Self::remove`] where [`WriteSupport::links`] is allowed.
     ///
     /// The default cannot know how many names the item has (this trait has no
@@ -1492,7 +1497,7 @@ pub trait FileSystemWrite: Send + Sync {
     /// Renames or moves the one name `name` in `parent` to `new_name` in
     /// `new_parent`, the other names of the item staying as they are. For a
     /// format where every name of a hard link shows as one node, so
-    /// [`Self::rename`] cannot say which is meant; the app calls this in its
+    /// [`Self::rename`] cannot say which is meant; a caller uses this in its
     /// place where [`WriteSupport::links`] is allowed.
     ///
     /// The default says `Unsupported`; the caller then uses [`Self::rename`].
@@ -2527,8 +2532,8 @@ impl ContainerVolume {
     }
 }
 
-/// What a volume of a container is for. The app orders and dims sidebar
-/// rows by this; it never decides what can be read.
+/// What a volume of a container is for. For ordering and display; it never
+/// decides what can be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum VolumeRole {
@@ -2545,7 +2550,7 @@ pub enum VolumeRole {
 }
 
 impl VolumeRole {
-    /// The role as the sidebar shows it.
+    /// The role's name for display.
     pub fn name(self) -> &'static str {
         match self {
             Self::System => "System",

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! `BlockSource`, sub-range slices and an in-memory source.
+//! `BlockSource` and `BlockTarget`, sub-range slices and in-memory versions.
 //!
 //! A source stack is built bottom up: a base source (a host file, a device,
-//! a decoded disk image), then one `CachedSource`
-//! over it, then a [`Slice`] per partition. Every partition of a disk then
-//! shares one cache keyed by the base source's chunks.
+//! a decoded disk image), then a [`Slice`] per partition.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

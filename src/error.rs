@@ -25,8 +25,8 @@ pub enum Error {
         source: io::Error,
     },
 
-    /// The operating system refused access. The app shows "needs elevation"
-    /// for a device and "no permission" for a folder.
+    /// The operating system refused access: a device may need elevation, a
+    /// folder may not be permitted.
     #[error("{context}: access denied")]
     AccessDenied {
         /// What the engine was doing.
@@ -125,13 +125,13 @@ pub enum Error {
     },
 
     /// The volume or image cannot be written, and `reason` says why in words
-    /// the app can show ("hardware locked", "journal needs replay").
+    /// that can be shown to a person ("hardware locked", "journal needs replay").
     ///
     /// **The rule:** a volume in a state that forbids writing (dirty, not
     /// cleanly unmounted, hibernated, an unreplayed journal or log, a
     /// read-only flag) is `ReadOnly`; the user can fix it (run First Aid,
     /// shut Windows down fully). A format that lacks a feature, or a feature
-    /// the writer does not build, is [`Error::Unsupported`]. The app tells
+    /// the writer does not build, is [`Error::Unsupported`]. A caller tells
     /// "not writable now" from "this format cannot" by the variant, not by
     /// matching text; `FileSystem::health` gives the same answer before a write.
     #[error("read-only: {reason}")]

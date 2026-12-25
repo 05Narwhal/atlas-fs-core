@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! What a format crate can do, as static data (Y5 A1).
+//! What a format crate can do, as static data.
 //!
 //! Every filesystem, layer, image and archive crate describes itself with
 //! one or more [`Capabilities`] records, a `const` that needs no volume to
-//! exist: the documents are generated from it, and the app asks it before it
+//! exist: the documents are generated from it, and a program asks it before it
 //! offers an operation. The two sides are kept apart (what the crate reads,
 //! what it writes), each feature is its own [`Cell`], and every cell says how
 //! it is known ([`Level`]) and where the proof is ([`Cell::proof`]).
@@ -233,7 +233,7 @@ pub struct Cell {
     /// How it is known.
     pub level: Level,
     /// The proof: `test:<fn name>` (a test in the crate), `release:<row>` (a
-    /// row of `y4-progress/release.md`) or `doc:<path>`. Several are
+    /// row of a release record) or `doc:<path>`. Several are
     /// separated by `; `. Empty for [`Level::NotApplicable`],
     /// [`Level::NotSupported`] and [`Level::Implemented`].
     pub proof: &'static str,
@@ -269,7 +269,7 @@ impl Cell {
     }
 }
 
-/// How a format limits names, for the check before a write (Q4).
+/// How a format limits names, for the check before a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NameRule {

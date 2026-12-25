@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Repair inside a write (Y5 M1): what a writer may put right on its own, and what it must
+//! Repair inside a write: what a writer may put right on its own, and what it must
 //! keep first.
 //!
 //! A writer repairs **only** small faults that the format's native checker also fixes without

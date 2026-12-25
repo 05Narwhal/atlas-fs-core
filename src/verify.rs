@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Verify after write (Y5 A2): the write contract's read-back check.
+//! Verify after write: the write contract's read-back check.
 //!
 //! A writer that is not proven on real devices is not trusted to have written what it was
 //! given. The caller wraps the source it hands to [`FileSystemWrite::create_file`] in a
@@ -29,10 +29,10 @@ use crate::fs::{FileSystem, NodeId, Stream};
 /// When a write is read back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyPolicy {
-    /// Every writer that is not proven on real devices (today every one but NTFS on Windows).
+    /// Every writer that is not proven on real devices.
     #[default]
     Auto,
-    /// Every writer, proven or not (the setting that forces it everywhere).
+    /// Every writer, proven or not.
     Always,
 }
 

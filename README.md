@@ -2,16 +2,19 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-fs-core.svg)](https://crates.io/crates/atlas-fs-core) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-fs-core/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-fs-core/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-fs-core.svg)
 
-**The shared traits and types behind every `atlas-*` filesystem and disk image reader.**
+**The shared traits and types behind every `atlas-*` filesystem and disk image crate.**
 
-`atlas-fs-core` is the small foundation the other crates stand on. It defines how bytes are read from a device or an image, what a read-only filesystem looks like to a caller, and one error type that every reader returns. A format crate such as `atlas-hfsplus` implements `FileSystem` on top of a `BlockSource`; an application written against these traits can open any of them the same way.
+`atlas-fs-core` is the small foundation the other crates stand on. It defines how bytes are read from and written to a device or an image, what a filesystem looks like to a caller (reading, and writing where a crate has a writer), and one error type that every crate returns. A format crate such as `atlas-hfsplus` implements `FileSystem` on top of a `BlockSource`; an application written against these traits can open any of them the same way.
 
 ## What it provides
 
 - **`io::block::BlockSource`**: positional, thread-safe reads over a device, an image file, memory or a slice of any of them. `FileSource`, `MemSource` and `Slice` implement it; so do the disk image and encryption crates, which present a decoded disk as a `BlockSource`.
-- **`fs::FileSystem`**: a read-only tree of nodes named by `NodeId`. It offers `lookup`, `read_dir` (a `DirStream` that fills `DirBatch`es, so a large folder never needs one huge allocation), `metadata`, and `open` (a `BlockSource` over a file's bytes). Extents, extended attributes, snapshots and a whole-volume scan are optional capabilities.
+- **`io::block::BlockTarget`**: a source that can also be written, with a durable `flush`. `FileTarget`, `MemTarget` and `WritableSlice` implement it.
+- **`fs::FileSystem`**: a tree of nodes named by `NodeId`. It offers `lookup`, `read_dir` (a `DirStream` that fills `DirBatch`es, so a large folder never needs one huge allocation), `metadata`, and `open` (a `BlockSource` over a file's bytes). Extents, extended attributes, snapshots and a whole-volume scan are optional capabilities.
+- **`fs::FileSystemWrite`**: the write side of a volume mounted writable: create, overwrite, rename, remove, and where a format has them links, attributes, named streams and clones. `verify` reads a written file back; `repair` is the rule for small repairs inside a write.
+- **`alloc`**: a run allocator over an allocation bitmap, for writers.
 - **Container types**: `ContainerVolume`, `VolumeRole`, `VolumeState` and `LockedVolume` describe containers that hold several volumes (APFS) or volumes that need unlocking (LUKS, BitLocker).
-- **`error::Error`**: the one error type every reader returns. Corrupt input is reported as an error with a location and a kind, never as a panic.
+- **`error::Error`**: the one error type every crate returns. Corrupt input is reported as an error with a location and a kind, never as a panic.
 
 ## Quick start
 
